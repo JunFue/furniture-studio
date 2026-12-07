@@ -1,0 +1,374 @@
+import assert from "node:assert/strict";
+import { NextRequest } from "next/server";
+import { GET, POST } from "../src/app/api/generate/route";
+import { computeBOM } from "../src/lib/bom";
+import { optimizeCutList } from "../src/lib/cutListOptimizer";
+import { generateOrRefineLocalParametric } from "../src/lib/parametricFallback";
+import { PRESET_LIST } from "../src/lib/presets";
+import { validateBlueprint } from "../src/lib/validator";
+import { FurnitureBlueprintSchema, type FurnitureBlueprint } from "../src/types/furniture";
+
+console.log("=== JoineryLab Core Engine Verification ===\n");
+
+// 1. Validate all 5 presets pass strict Zod schema and structural validator with 0 errors & 0 warnings
+for (const entry of PRESET_LIST) {
+  const parsed = FurnitureBlueprintSchema.parse(entry.blueprint);
+  const val = validateBlueprint(parsed);
+  console.log(
+    `[PRESET] ${entry.shortLabel} (${parsed.metadata.name}): ${parsed.parts.length} parts, errors=${val.summary.errors}, warnings=${val.summary.warnings}, infos=${val.summary.infos}`
+  );
+  if (val.summary.errors > 0 || val.summary.warnings > 0) {
+    console.error("Validation issues:", JSON.stringify(val.issues, null, 2));
+  }
+  assert.equal(val.summary.errors, 0, `${entry.key} must have 0 structural errors`);
+  assert.equal(val.summary.warnings, 0, `${entry.key} must have 0 span warnings`);
+
+  const cut = optimizeCutList(parsed, { kerfMm: 3.2, trimMm: 5, respectGrain: true });
+  assert.equal(cut.oversizedParts.length, 0, `${entry.key} must have 0 oversized parts`);
+  const bom = computeBOM(parsed, cut);
+  assert.ok(bom.stockItems.length > 0, `${entry.key} must generate BOM stock items`);
+  console.log(
+    `         Cut-List: ${cut.totalSheets} sheets (${cut.overallSheetEfficiencyPct.toFixed(
+      1
+    )}% yield), ${cut.totalLinearBars} bars (${cut.overallLinearEfficiencyPct.toFixed(
+      1
+    )}% yield), Est $${bom.estimatedTotalCost.toFixed(2)}`
+  );
+}
+
+// 2. Synthetic validator tests
+const baseShelf: FurnitureBlueprint = structuredClone(PRESET_LIST[0].blueprint);
+
+// 2a. Floating part detection
+const floatTest = structuredClone(baseShelf);
+floatTest.parts.push({
+  id: "floating-test",
+  label: "Floating Shelf",
+  role: "shelf",
+  materialId: "mat-birch-18",
+  lengthMm: 300,
+  widthMm: 200,
+  thicknessMm: 18,
+  position: [0, 900, 500],
+  rotation: [0, 0, 0],
+  grainDirection: "length",
+  edgeBanding: { top: false, bottom: false, left: false, right: false },
+  assemblyStep: 3,
+});
+const floatRes = validateBlueprint(floatTest);
+assert.ok(
+  floatRes.issues.some((i) => i.type === "floating_part" && i.partIds.includes("floating-test")),
+  "Validator must detect floating part"
+);
+console.log("\n[PASS] Floating part detector triggered cleanly.");
+
+// 2b. AABB collision detection (10mm overlap)
+const collTest = structuredClone(baseShelf);
+collTest.parts[6].position = [0, 413, 3];
+collTest.parts[7].position = [0, 421, 3]; // 18mm thick boards 8mm apart => 10mm overlap
+const collRes = validateBlueprint(collTest);
+assert.ok(
+  collRes.issues.some((i) => i.type === "collision"),
+  "Validator must detect 10mm AABB collision"
+);
+console.log("[PASS] AABB collision detector triggered cleanly.");
+
+// 2c. Unsupported horizontal span check (1100mm on 18mm ply, 700mm on 12mm ply)
+const spanTest: FurnitureBlueprint = {
+  metadata: {
+    name: "Span Test Table",
+    description: "Long span bench",
+    overallWidthMm: 1200,
+    overallDepthMm: 400,
+    overallHeightMm: 450,
+    units: "mm",
+    difficulty: "beginner",
+  },
+  materials: [
+    {
+      id: "mat-18",
+      name: "18mm Plywood",
+      type: "sheet",
+      thicknessMm: 18,
+      stockWidthMm: 1220,
+      stockLengthMm: 2440,
+      colorHex: "#DEC29B",
+      woodGrain: true,
+    },
+    {
+      id: "mat-12",
+      name: "12mm Plywood",
+      type: "sheet",
+      thicknessMm: 12,
+      stockWidthMm: 1220,
+      stockLengthMm: 2440,
+      colorHex: "#DEC29B",
+      woodGrain: true,
+    },
+  ],
+  parts: [
+    {
+      id: "side-l",
+      label: "Left Side",
+      role: "left_side",
+      materialId: "mat-18",
+      lengthMm: 432,
+      widthMm: 400,
+      thicknessMm: 18,
+      position: [-591, 216, 0],
+      rotation: [0, 0, Math.PI / 2],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 1,
+    },
+    {
+      id: "side-r",
+      label: "Right Side",
+      role: "right_side",
+      materialId: "mat-18",
+      lengthMm: 432,
+      widthMm: 400,
+      thicknessMm: 18,
+      position: [591, 216, 0],
+      rotation: [0, 0, Math.PI / 2],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 1,
+    },
+    {
+      id: "top-18",
+      label: "Long 18mm Top",
+      role: "top_panel",
+      materialId: "mat-18",
+      lengthMm: 1200,
+      widthMm: 400,
+      thicknessMm: 18,
+      position: [0, 441, 0],
+      rotation: [0, 0, 0],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 2,
+    },
+    {
+      id: "shelf-12",
+      label: "12mm Mid Shelf",
+      role: "shelf",
+      materialId: "mat-12",
+      lengthMm: 1164,
+      widthMm: 400,
+      thicknessMm: 12,
+      position: [0, 220, 0],
+      rotation: [0, 0, 0],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 2,
+    },
+  ],
+  connections: [],
+  assemblySteps: [{ stepNumber: 1, title: "Build", instruction: "Assemble", partIds: ["side-l", "side-r", "top-18", "shelf-12"] }],
+};
+const spanRes = validateBlueprint(spanTest);
+assert.ok(
+  spanRes.issues.some((i) => i.type === "unsupported_span" && i.partIds.includes("top-18")),
+  "Validator must warn/error on 1164mm unsupported 18mm span"
+);
+assert.ok(
+  spanRes.issues.some((i) => i.type === "unsupported_span" && i.severity === "error" && i.partIds.includes("shelf-12")),
+  "Validator must error on 1164mm unsupported 12mm span"
+);
+console.log("[PASS] Unsupported horizontal span check triggered cleanly for 18mm and 12mm boards.");
+
+// 2d. Dado joint exemption (5mm engagement declared in connections)
+const dadoTest: FurnitureBlueprint = {
+  metadata: {
+    name: "Dado Test",
+    description: "Dado joint",
+    overallWidthMm: 600,
+    overallDepthMm: 300,
+    overallHeightMm: 600,
+    units: "mm",
+    difficulty: "beginner",
+  },
+  materials: [
+    {
+      id: "mat-18",
+      name: "18mm Birch",
+      type: "sheet",
+      thicknessMm: 18,
+      stockWidthMm: 1220,
+      stockLengthMm: 2440,
+      colorHex: "#DEC29B",
+      woodGrain: true,
+    },
+  ],
+  parts: [
+    {
+      id: "left",
+      label: "Left Side",
+      role: "left_side",
+      materialId: "mat-18",
+      lengthMm: 600,
+      widthMm: 300,
+      thicknessMm: 18,
+      position: [-291, 300, 0],
+      rotation: [0, 0, Math.PI / 2],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 1,
+    },
+    {
+      id: "right",
+      label: "Right Side",
+      role: "right_side",
+      materialId: "mat-18",
+      lengthMm: 600,
+      widthMm: 300,
+      thicknessMm: 18,
+      position: [291, 300, 0],
+      rotation: [0, 0, Math.PI / 2],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 1,
+    },
+    {
+      id: "shelf-dado",
+      label: "Dado Shelf",
+      role: "shelf",
+      materialId: "mat-18",
+      lengthMm: 574, // penetrates 5mm into each side (-287..+287 vs inner -282..+282)
+      widthMm: 300,
+      thicknessMm: 18,
+      position: [0, 300, 0],
+      rotation: [0, 0, 0],
+      grainDirection: "length",
+      edgeBanding: { top: false, bottom: false, left: false, right: false },
+      assemblyStep: 2,
+    },
+  ],
+  connections: [
+    {
+      id: "c1",
+      partAId: "shelf-dado",
+      partBId: "left",
+      jointType: "dado",
+      fastenerSpec: "5mm Stopped Dado + Glue",
+      quantity: 1,
+      anchorPoints: [[-282, 300, 0]],
+      notes: "Dado left",
+    },
+    {
+      id: "c2",
+      partAId: "shelf-dado",
+      partBId: "right",
+      jointType: "dado",
+      fastenerSpec: "5mm Stopped Dado + Glue",
+      quantity: 1,
+      anchorPoints: [[282, 300, 0]],
+      notes: "Dado right",
+    },
+  ],
+  assemblySteps: [{ stepNumber: 1, title: "Assemble", instruction: "Fit dado", partIds: ["left", "right", "shelf-dado"] }],
+};
+const dadoRes = validateBlueprint(dadoTest);
+assert.equal(dadoRes.summary.errors, 0, "Declared 5mm dado joints must NOT fail collision check");
+assert.equal(dadoRes.summary.infos, 2, "Dado joints should emit 2 info items");
+console.log("[PASS] Dado joint exemption respected cleanly.");
+
+// 3. Local parametric refinement test
+const tvBase = PRESET_LIST.find((p) => p.key === "tv_console")!.blueprint;
+const refined = generateOrRefineLocalParametric({
+  prompt: "Make it 30cm wider, add a middle divider, and switch to 12mm plywood",
+  mode: "refine",
+  currentBlueprint: tvBase,
+  hasImage: true,
+});
+const refinedVal = validateBlueprint(refined);
+assert.equal(refined.metadata.overallWidthMm, 1900, "Refined TV console should be 1900mm wide");
+assert.equal(refinedVal.summary.errors, 0, "Refined TV console must have 0 structural errors");
+assert.equal(refinedVal.summary.warnings, 0, "Refined TV console must have 0 span warnings");
+assert.ok(Boolean(refined.metadata.inferredScaleNote), "Refined image prompt must include inferredScaleNote");
+console.log(
+  `[PASS] Local parametric refinement: ${refined.metadata.overallWidthMm}mm wide, ${
+    refined.parts.filter((p) => p.role === "divider").length
+  } dividers, errors=${refinedVal.summary.errors}, warnings=${refinedVal.summary.warnings}`
+);
+
+// 4. 2D Cut-List Disjointness, Kerf, and Grain-Lock Verification
+for (const entry of PRESET_LIST) {
+  const locked = optimizeCutList(entry.blueprint, {
+    kerfMm: 3.2,
+    trimMm: 5,
+    respectGrain: true,
+  });
+  for (const matOpt of locked.sheetsByMaterial) {
+    for (const sheet of matOpt.sheets) {
+      // Check pairwise non-overlap and kerf margin >= 3.1mm
+      for (let i = 0; i < sheet.placements.length; i++) {
+        const a = sheet.placements[i];
+        assert.ok(a.xMm >= sheet.trimMm - 0.01, "Placement must respect left trim");
+        assert.ok(a.yMm >= sheet.trimMm - 0.01, "Placement must respect top trim");
+        assert.ok(
+          a.xMm + a.placedLengthMm <= sheet.stockLengthMm - sheet.trimMm + 0.01,
+          "Placement must fit inside right trim"
+        );
+        assert.ok(
+          a.yMm + a.placedWidthMm <= sheet.stockWidthMm - sheet.trimMm + 0.01,
+          "Placement must fit inside bottom trim"
+        );
+        if (matOpt.material.woodGrain && a.grainDirection === "length") {
+          assert.equal(a.rotated, false, `Grain-locked length part ${a.partId} must not rotate`);
+        }
+        for (let j = i + 1; j < sheet.placements.length; j++) {
+          const b = sheet.placements[j];
+          const sepX = Math.max(b.xMm - (a.xMm + a.placedLengthMm), a.xMm - (b.xMm + b.placedLengthMm));
+          const sepY = Math.max(b.yMm - (a.yMm + a.placedWidthMm), a.yMm - (b.yMm + b.placedWidthMm));
+          const maxSep = Math.max(sepX, sepY);
+          assert.ok(
+            maxSep >= sheet.kerfMm - 0.1,
+            `Parts ${a.partId} and ${b.partId} on sheet ${sheet.sheetIndex} must be separated by at least kerf (${maxSep}mm < ${sheet.kerfMm}mm)`
+          );
+        }
+      }
+    }
+  }
+}
+console.log("[PASS] 2D Guillotine non-overlap, trim, kerf separation, and grain-lock assertions passed across all presets.");
+
+// 5. Direct /api/generate GET and POST route verification
+async function verifyApiRoute() {
+  const getRes = await GET();
+  assert.equal(getRes.status, 200, "GET /api/generate must return 200");
+  const getJson = (await getRes.json()) as { geminiConfigured: boolean; model: string };
+  assert.equal(typeof getJson.geminiConfigured, "boolean");
+  assert.ok(getJson.model.length > 0);
+
+  const postReq = new NextRequest("http://localhost:3000/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt: "Make it 30cm wider, add a middle divider, and switch to 12mm plywood",
+      mode: "refine",
+      currentBlueprint: tvBase,
+    }),
+  });
+  const postRes = await POST(postReq);
+  assert.equal(postRes.status, 200, "POST /api/generate must return 200");
+  const postJson = (await postRes.json()) as {
+    blueprint: FurnitureBlueprint;
+    validation: { summary: { errors: number } };
+    engine: string;
+  };
+  assert.equal(postJson.blueprint.metadata.overallWidthMm, 1900);
+  assert.equal(postJson.validation.summary.errors, 0);
+  assert.equal(postJson.engine, "local_parametric");
+  console.log("[PASS] Direct /api/generate GET & POST verification passed cleanly.");
+}
+
+verifyApiRoute()
+  .then(() => {
+    console.log("\nALL CORE VERIFICATIONS PASSED!");
+  })
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
