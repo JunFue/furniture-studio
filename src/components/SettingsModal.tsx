@@ -63,7 +63,7 @@ export default function SettingsModal({
             </div>
             <p className="mt-1 text-[11px] text-[#78716C]">
               Active model: <code className="font-mono">{geminiModel}</code>. If not set in{" "}
-              <code className="font-mono">.env.local</code>, you can supply a key below for your
+              <code className="font-mono">.env</code> / <code className="font-mono">.env.local</code>, you can supply a key below for your
               browser session or use the built-in Local Parametric Engine.
             </p>
           </div>

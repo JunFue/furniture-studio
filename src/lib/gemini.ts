@@ -1,4 +1,4 @@
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
   FurnitureBlueprintSchema,
   normalizeRawBlueprint,
@@ -10,6 +10,8 @@ import {
   formatValidationReportForAI,
   validateBlueprint,
 } from "@/lib/validator";
+
+export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 
 export const FURNITURE_RESPONSE_JSON_SCHEMA = {
   type: "object",
@@ -258,7 +260,7 @@ export async function generateOrRefineWithGemini(
   params: GeminiGenerateParams
 ): Promise<GeminiGenerateResult> {
   const ai = new GoogleGenAI({ apiKey: params.apiKey });
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
 
   const anchorText = buildScaleAnchorText(params.scaleAnchor);
   const hasImage = Boolean(params.imageBase64 && params.imageMimeType);
@@ -305,7 +307,9 @@ Output the complete Parametric Assembly JSON strictly matching the schema.`;
       systemInstruction: SYSTEM_INSTRUCTION,
       responseMimeType: "application/json",
       responseJsonSchema: FURNITURE_RESPONSE_JSON_SCHEMA,
-      temperature: 0.25,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MEDIUM,
+      },
     },
   });
 
@@ -344,7 +348,9 @@ Return the corrected complete Blueprint JSON.`;
           systemInstruction: SYSTEM_INSTRUCTION,
           responseMimeType: "application/json",
           responseJsonSchema: FURNITURE_RESPONSE_JSON_SCHEMA,
-          temperature: 0.1,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.HIGH,
+          },
         },
       });
 

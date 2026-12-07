@@ -109,7 +109,7 @@ export default function FurnitureStudio() {
     preferLocalEngine: false,
   });
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
-  const [geminiModel, setGeminiModel] = useState("gemini-2.5-flash");
+  const [geminiModel, setGeminiModel] = useState("gemini-4-hydrogen");
   const [toast, setToast] = useState<{
     message: string;
     tone: "info" | "success" | "warning" | "error";

@@ -340,7 +340,11 @@ async function verifyApiRoute() {
   assert.equal(getRes.status, 200, "GET /api/generate must return 200");
   const getJson = (await getRes.json()) as { geminiConfigured: boolean; model: string };
   assert.equal(typeof getJson.geminiConfigured, "boolean");
-  assert.ok(getJson.model.length > 0);
+  assert.equal(
+    getJson.model,
+    process.env.GEMINI_MODEL || "gemini-4-hydrogen",
+    "Default model must be gemini-4-hydrogen"
+  );
 
   const postReq = new NextRequest("http://localhost:3000/api/generate", {
     method: "POST",

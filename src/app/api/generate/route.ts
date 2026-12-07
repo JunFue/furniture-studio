@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { generateOrRefineWithGemini } from "@/lib/gemini";
+import { DEFAULT_GEMINI_MODEL, generateOrRefineWithGemini } from "@/lib/gemini";
 import { generateOrRefineLocalParametric } from "@/lib/parametricFallback";
 import { validateBlueprint } from "@/lib/validator";
 import { FurnitureBlueprintSchema } from "@/types/furniture";
@@ -30,7 +30,7 @@ function parseDataUrl(dataUrl?: string): { base64?: string; mimeType?: string } 
 export async function GET() {
   return NextResponse.json({
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    model: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
   });
 }
 
