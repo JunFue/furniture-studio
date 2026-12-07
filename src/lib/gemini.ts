@@ -12,6 +12,7 @@ import {
 } from "@/lib/validator";
 import {
   estimateHydrogenCostUsd,
+  SERVICE_UNAVAILABLE_USER_MESSAGE,
   type BuildErrorInfo,
   type BuildStreamMetrics,
   type GenerateStreamEvent,
@@ -19,6 +20,38 @@ import {
 } from "@/types/buildProgress";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
+export const FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const DEFAULT_RETRY_MAX_ATTEMPTS = 3;
+export const DEFAULT_RETRY_BASE_DELAY_MS = 1500;
+
+/**
+ * Builds the ordered, deduplicated Gemini model fallback chain starting from
+ * the configured primary model (`process.env.GEMINI_MODEL || "gemini-4-hydrogen"`),
+ * falling back to `"gemini-3.5-flash-lite"` (and vice versa).
+ */
+export function buildGeminiModelFallbackChain(
+  configuredModel?: string
+): string[] {
+  const primary = configuredModel?.trim() || DEFAULT_GEMINI_MODEL;
+  const candidates =
+    primary === FALLBACK_GEMINI_MODEL
+      ? [FALLBACK_GEMINI_MODEL, DEFAULT_GEMINI_MODEL]
+      : [primary, FALLBACK_GEMINI_MODEL, DEFAULT_GEMINI_MODEL];
+  return Array.from(new Set(candidates));
+}
+
+/**
+ * Selects Gemini thinking level to keep peak compute load fast and avoid timeouts:
+ * - Initial generation (`mode === "generate"`): MEDIUM (reduced from HIGH)
+ * - Follow-up edits (`mode === "refine"`): LOW
+ */
+export function getThinkingLevelForRequest(
+  mode: "generate" | "refine",
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  _phase: "initial" | "repair" = "initial"
+): ThinkingLevel {
+  return mode === "refine" ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM;
+}
 
 export const FURNITURE_RESPONSE_JSON_SCHEMA = {
   type: "object",
@@ -225,6 +258,40 @@ VISION & SCALE ANCHORS:
 - If the user provides target scale anchor dimensions (Width, Depth, or Height), obey those exact dimensions.
 - If the user leaves dimensions unspecified when uploading an image, infer realistic ergonomic woodworking dimensions (e.g., desk height 750mm, counter/credenza height 900mm, TV console height 500–550mm, shelf depth 300–350mm, bedside height 550mm) and clearly explain your proportional assumptions in metadata.inferredScaleNote.`;
 
+export type GeminiClientLike = Pick<GoogleGenAI, "models">;
+
+export interface RetryWithBackoffOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  abortSignal?: AbortSignal;
+  shouldRetry?: (err: unknown) => boolean;
+  onRetry?: (info: {
+    attempt: number;
+    maxAttempts: number;
+    delayMs: number;
+    error: unknown;
+  }) => void;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  randomFn?: () => number;
+}
+
+export interface FallbackExecutionOptions
+  extends Omit<RetryWithBackoffOptions, "onRetry"> {
+  models: string[];
+  onRetry?: (info: {
+    model: string;
+    attempt: number;
+    maxAttempts: number;
+    delayMs: number;
+    error: unknown;
+  }) => void;
+  onModelFallback?: (info: {
+    failedModel: string;
+    nextModel: string;
+    error: unknown;
+  }) => void;
+}
+
 export interface GeminiGenerateParams {
   prompt: string;
   mode: "generate" | "refine";
@@ -235,6 +302,15 @@ export interface GeminiGenerateParams {
   apiKey: string;
   onEvent?: (event: GenerateStreamEvent) => void;
   abortSignal?: AbortSignal;
+  /** Optional override for model fallback chain (defaults to env GEMINI_MODEL -> fallback chain). */
+  models?: string[];
+  /** Optional injected client for deterministic testing. */
+  client?: GeminiClientLike;
+  /** Optional retry/backoff timing overrides (used by tests). */
+  retryOptions?: Pick<
+    RetryWithBackoffOptions,
+    "maxAttempts" | "baseDelayMs" | "sleepFn" | "randomFn"
+  >;
 }
 
 export interface GeminiGenerateResult {
@@ -243,6 +319,8 @@ export interface GeminiGenerateResult {
   repaired: boolean;
   initialErrorCount: number;
   usage: TokenUsage;
+  modelUsed: string;
+  usedFallback: boolean;
 }
 
 function emptyUsage(): TokenUsage {
@@ -270,24 +348,342 @@ function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return combined;
 }
 
-export function classifyGeminiError(err: unknown): BuildErrorInfo {
+function getRawErrorMessage(err: unknown): string {
+  const errObj =
+    err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  if (err instanceof Error) return err.message;
+  if (typeof errObj?.message === "string") return errObj.message;
+  return String(err ?? "Unknown Gemini API error");
+}
+
+function isCancelledError(err: unknown): boolean {
   const errObj =
     err && typeof err === "object" ? (err as Record<string, unknown>) : null;
   const errName = typeof errObj?.name === "string" ? errObj.name : "";
-  const rawMessage =
-    err instanceof Error
-      ? err.message
-      : typeof errObj?.message === "string"
-      ? errObj.message
-      : String(err ?? "Unknown Gemini API error");
-  const lower = rawMessage.toLowerCase();
-
-  if (
+  const lower = getRawErrorMessage(err).toLowerCase();
+  return (
     errName === "AbortError" ||
     lower.includes("aborted") ||
     lower.includes("build cancelled") ||
     lower.includes("the operation was aborted")
+  );
+}
+
+export function extractHttpStatus(err: unknown): number | undefined {
+  if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    if (typeof obj.status === "number" && obj.status >= 100 && obj.status < 600) {
+      return obj.status;
+    }
+    if (
+      typeof obj.statusCode === "number" &&
+      obj.statusCode >= 100 &&
+      obj.statusCode < 600
+    ) {
+      return obj.statusCode;
+    }
+    if (typeof obj.code === "number" && obj.code >= 100 && obj.code < 600) {
+      return obj.code;
+    }
+    if (obj.error && typeof obj.error === "object") {
+      const nested = obj.error as Record<string, unknown>;
+      if (
+        typeof nested.code === "number" &&
+        nested.code >= 100 &&
+        nested.code < 600
+      ) {
+        return nested.code;
+      }
+      if (
+        typeof nested.status === "number" &&
+        nested.status >= 100 &&
+        nested.status < 600
+      ) {
+        return nested.status;
+      }
+    }
+  }
+
+  const rawMessage = getRawErrorMessage(err);
+  const jsonStart = rawMessage.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart)) as Record<
+        string,
+        unknown
+      >;
+      const nested =
+        parsed.error && typeof parsed.error === "object"
+          ? (parsed.error as Record<string, unknown>)
+          : parsed;
+      if (
+        typeof nested.code === "number" &&
+        nested.code >= 100 &&
+        nested.code < 600
+      ) {
+        return nested.code;
+      }
+    } catch {
+      // Fall through to regex matching
+    }
+  }
+
+  const codeMatch = rawMessage.match(/"code"\s*:\s*(\d{3})/);
+  if (codeMatch) {
+    return Number(codeMatch[1]);
+  }
+
+  const statusTokenMatch = rawMessage.match(
+    /\b(400|401|403|404|429|500|502|503|504)\b/
+  );
+  if (statusTokenMatch) {
+    return Number(statusTokenMatch[1]);
+  }
+
+  return undefined;
+}
+
+function extractReadableErrorMessage(rawMessage: string): string {
+  const jsonStart = rawMessage.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart)) as Record<
+        string,
+        unknown
+      >;
+      const nested =
+        parsed.error && typeof parsed.error === "object"
+          ? (parsed.error as Record<string, unknown>)
+          : parsed;
+      if (typeof nested.message === "string" && nested.message.trim()) {
+        return nested.message.trim();
+      }
+    } catch {
+      // Keep rawMessage when not parseable JSON
+    }
+  }
+  return rawMessage;
+}
+
+export function isServiceUnavailableError(err: unknown): boolean {
+  if (isCancelledError(err)) return false;
+  const status = extractHttpStatus(err);
+  if (status !== undefined) {
+    return status === 503;
+  }
+  const lower = getRawErrorMessage(err).toLowerCase();
+  return (
+    lower.includes("service unavailable") ||
+    lower.includes("unavailable") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded")
+  );
+}
+
+function isRateLimitOr429Error(err: unknown): boolean {
+  if (isCancelledError(err)) return false;
+  const status = extractHttpStatus(err);
+  if (status !== undefined) {
+    return status === 429;
+  }
+  const lower = getRawErrorMessage(err).toLowerCase();
+  return (
+    lower.includes("resource_exhausted") ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("quota")
+  );
+}
+
+/**
+ * Returns true ONLY for transient 503 (UNAVAILABLE) or 429 (Too Many Requests / rate limit) errors.
+ * Never retries 400/401/403/404 client errors, cancellations, or non-transient failures.
+ */
+export function isRetryableTransientError(err: unknown): boolean {
+  if (isCancelledError(err)) return false;
+  const status = extractHttpStatus(err);
+  if (status !== undefined) {
+    return status === 503 || status === 429;
+  }
+
+  const lower = getRawErrorMessage(err).toLowerCase();
+  if (
+    lower.includes("invalid_argument") ||
+    lower.includes("invalid api key") ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("api key not valid") ||
+    lower.includes("unauthenticated") ||
+    lower.includes("permission_denied") ||
+    lower.includes("bad request")
   ) {
+    return false;
+  }
+
+  return isServiceUnavailableError(err) || isRateLimitOr429Error(err);
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException("Build cancelled by user.", "AbortError");
+  }
+}
+
+/**
+ * Computes exponential backoff delay with +/- 20% random jitter.
+ * Default baseDelayMs = 1500ms -> ~1.5s, ~3.0s, ~6.0s for retry indices 0, 1, 2.
+ */
+export function computeBackoffDelayMs(
+  retryIndex: number,
+  baseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
+  randomFn: () => number = Math.random
+): number {
+  const exponentialDelay = baseDelayMs * Math.pow(2, retryIndex);
+  const jitterFactor = 0.8 + randomFn() * 0.4;
+  return Math.max(1, Math.round(exponentialDelay * jitterFactor));
+}
+
+export async function sleepWithAbort(
+  ms: number,
+  abortSignal?: AbortSignal
+): Promise<void> {
+  throwIfAborted(abortSignal);
+  if (ms <= 0) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Build cancelled by user.", "AbortError"));
+    };
+
+    const timer = setTimeout(() => {
+      abortSignal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    if (abortSignal) {
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+/**
+ * Retries an async Gemini operation up to `maxAttempts` (default 3) using
+ * exponential backoff with random jitter ONLY on transient 503 or 429 errors.
+ */
+export async function retryWithBackoff<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: RetryWithBackoffOptions = {}
+): Promise<T> {
+  const maxAttempts = Math.max(
+    1,
+    options.maxAttempts ?? DEFAULT_RETRY_MAX_ATTEMPTS
+  );
+  const baseDelayMs = options.baseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const shouldRetry = options.shouldRetry ?? isRetryableTransientError;
+  const sleep = options.sleepFn ?? sleepWithAbort;
+  const randomFn = options.randomFn ?? Math.random;
+
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    throwIfAborted(options.abortSignal);
+    try {
+      return await operation(attempt);
+    } catch (err) {
+      lastError = err;
+      if (isCancelledError(err) || options.abortSignal?.aborted) {
+        throw err;
+      }
+
+      const canRetry = attempt < maxAttempts && shouldRetry(err);
+      if (!canRetry) {
+        throw err;
+      }
+
+      const delayMs = computeBackoffDelayMs(attempt - 1, baseDelayMs, randomFn);
+      options.onRetry?.({
+        attempt,
+        maxAttempts,
+        delayMs,
+        error: err,
+      });
+
+      await sleep(delayMs, options.abortSignal);
+    }
+  }
+
+  throw lastError;
+}
+
+/**
+ * Runs a Gemini operation across an ordered model fallback chain, applying
+ * `retryWithBackoff` to each model and falling back to the next model ONLY
+ * when a model still fails with a 503 UNAVAILABLE after retries.
+ */
+export async function executeWithModelFallback<T>(
+  operation: (model: string, attempt: number) => Promise<T>,
+  options: FallbackExecutionOptions
+): Promise<{ result: T; modelUsed: string; usedFallback: boolean }> {
+  const models =
+    options.models.length > 0
+      ? options.models
+      : buildGeminiModelFallbackChain();
+
+  let lastError: unknown;
+
+  for (let idx = 0; idx < models.length; idx++) {
+    const model = models[idx];
+    throwIfAborted(options.abortSignal);
+
+    try {
+      const result = await retryWithBackoff(
+        (attempt) => operation(model, attempt),
+        {
+          maxAttempts: options.maxAttempts,
+          baseDelayMs: options.baseDelayMs,
+          abortSignal: options.abortSignal,
+          shouldRetry: options.shouldRetry,
+          sleepFn: options.sleepFn,
+          randomFn: options.randomFn,
+          onRetry: options.onRetry
+            ? (info) => options.onRetry?.({ model, ...info })
+            : undefined,
+        }
+      );
+
+      return {
+        result,
+        modelUsed: model,
+        usedFallback: idx > 0,
+      };
+    } catch (err) {
+      lastError = err;
+      if (isCancelledError(err) || options.abortSignal?.aborted) {
+        throw err;
+      }
+
+      const hasNextModel = idx < models.length - 1;
+      if (hasNextModel && isServiceUnavailableError(err)) {
+        options.onModelFallback?.({
+          failedModel: model,
+          nextModel: models[idx + 1],
+          error: err,
+        });
+        continue;
+      }
+
+      throw err;
+    }
+  }
+
+  throw lastError;
+}
+
+export function classifyGeminiError(err: unknown): BuildErrorInfo {
+  const rawMessage = getRawErrorMessage(err);
+  const lower = rawMessage.toLowerCase();
+
+  if (isCancelledError(err)) {
     return {
       code: "cancelled",
       message: "Build cancelled by user.",
@@ -301,16 +697,36 @@ export function classifyGeminiError(err: unknown): BuildErrorInfo {
     ? Math.max(1, Math.ceil(parseFloat(retryMatch[1])))
     : undefined;
 
-  const status = typeof errObj?.status === "number" ? errObj.status : undefined;
-  const isQuotaOr429 =
-    status === 429 ||
-    lower.includes("429") ||
-    lower.includes("resource_exhausted") ||
-    lower.includes("quota") ||
-    lower.includes("rate limit") ||
-    lower.includes("too many requests");
+  const status = extractHttpStatus(err);
 
-  if (isQuotaOr429) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("invalid api key") ||
+    lower.includes("api key not valid") ||
+    lower.includes("permission_denied")
+  ) {
+    return {
+      code: "invalid_api_key",
+      status: status ?? 401,
+      message:
+        "Gemini API key was rejected or lacks permission. Check your key in .env or Settings.",
+      details: rawMessage,
+    };
+  }
+
+  if (isServiceUnavailableError(err)) {
+    return {
+      code: "service_unavailable",
+      status: 503,
+      retryAfterSec,
+      message: SERVICE_UNAVAILABLE_USER_MESSAGE,
+      details: rawMessage,
+    };
+  }
+
+  if (isRateLimitOr429Error(err)) {
     const isShortRateLimit =
       (lower.includes("perminute") ||
         lower.includes("per minute") ||
@@ -326,6 +742,7 @@ export function classifyGeminiError(err: unknown): BuildErrorInfo {
     if (isShortRateLimit) {
       return {
         code: "rate_limited",
+        status: 429,
         retryAfterSec,
         message: retryAfterSec
           ? `Gemini API rate limit reached. Please retry in ~${retryAfterSec}s or switch to the offline Local Parametric Engine.`
@@ -336,6 +753,7 @@ export function classifyGeminiError(err: unknown): BuildErrorInfo {
 
     return {
       code: "quota_exhausted",
+      status: 429,
       retryAfterSec,
       message:
         "Free-tier Gemini token quota is exhausted (429 RESOURCE_EXHAUSTED). Switch to the Local Parametric Engine for instant offline builds, wait for your daily quota reset, or enter a different API key in Settings.",
@@ -343,25 +761,10 @@ export function classifyGeminiError(err: unknown): BuildErrorInfo {
     };
   }
 
-  if (
-    status === 401 ||
-    status === 403 ||
-    lower.includes("api_key_invalid") ||
-    lower.includes("invalid api key") ||
-    lower.includes("api key not valid") ||
-    lower.includes("permission_denied")
-  ) {
-    return {
-      code: "invalid_api_key",
-      message:
-        "Gemini API key was rejected or lacks permission. Check your key in .env or Settings.",
-      details: rawMessage,
-    };
-  }
-
   return {
     code: "api_error",
-    message: rawMessage,
+    status,
+    message: extractReadableErrorMessage(rawMessage),
     details: rawMessage,
   };
 }
@@ -446,14 +849,8 @@ function scanStreamMetrics(jsonBuffer: string): BuildStreamMetrics {
   };
 }
 
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw new DOMException("Build cancelled by user.", "AbortError");
-  }
-}
-
 async function streamGeminiJson(params: {
-  ai: GoogleGenAI;
+  ai: GeminiClientLike;
   model: string;
   contents: Array<
     { text: string } | { inlineData: { data: string; mimeType: string } }
@@ -640,10 +1037,19 @@ async function streamGeminiJson(params: {
 export async function generateOrRefineWithGemini(
   params: GeminiGenerateParams
 ): Promise<GeminiGenerateResult> {
-  const ai = new GoogleGenAI({ apiKey: params.apiKey });
-  const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const ai: GeminiClientLike =
+    params.client ?? new GoogleGenAI({ apiKey: params.apiKey });
+  const modelChain =
+    params.models && params.models.length > 0
+      ? params.models
+      : buildGeminiModelFallbackChain(process.env.GEMINI_MODEL);
+  const primaryModel = modelChain[0];
   const { onEvent, abortSignal } = params;
 
+  const initialThinkingLevel = getThinkingLevelForRequest(
+    params.mode,
+    "initial"
+  );
   const anchorText = buildScaleAnchorText(params.scaleAnchor);
   const hasImage = Boolean(params.imageBase64 && params.imageMimeType);
 
@@ -653,11 +1059,12 @@ export async function generateOrRefineWithGemini(
     status: "done",
     title:
       params.mode === "refine"
-        ? `Prepared refinement context (${model})`
-        : `Prepared parametric generation request (${model})`,
+        ? `Prepared refinement context (${primaryModel})`
+        : `Prepared parametric generation request (${primaryModel})`,
     detail: [
       hasImage ? "Multimodal reference image attached" : "Text prompt",
       anchorText ? "Scale anchors locked" : "Ergonomic auto-scaling",
+      `thinking=${initialThinkingLevel.toLowerCase()}`,
     ].join(" · "),
   });
 
@@ -697,16 +1104,54 @@ Output the complete Parametric Assembly JSON strictly matching the schema.`;
   contents.push({ text: userPrompt });
 
   let totalUsage = emptyUsage();
-  const initialRes = await streamGeminiJson({
-    ai,
-    model,
-    contents,
-    thinkingLevel: ThinkingLevel.MEDIUM,
-    phase: "initial",
-    baseUsage: totalUsage,
-    onEvent,
-    abortSignal,
-  });
+  const initialCall = await executeWithModelFallback(
+    (candidateModel) =>
+      streamGeminiJson({
+        ai,
+        model: candidateModel,
+        contents,
+        thinkingLevel: initialThinkingLevel,
+        phase: "initial",
+        baseUsage: totalUsage,
+        onEvent,
+        abortSignal,
+      }),
+    {
+      models: modelChain,
+      abortSignal,
+      ...params.retryOptions,
+      onRetry: ({
+        model: retryingModel,
+        attempt,
+        maxAttempts,
+        delayMs,
+        error,
+      }) => {
+        const status = extractHttpStatus(error);
+        const reason =
+          status === 429
+            ? "rate limited (429)"
+            : "experiencing high demand (503)";
+        onEvent?.({
+          type: "log",
+          stage: "ai_think",
+          status: "warning",
+          title: `${retryingModel} ${reason} — retrying attempt ${attempt + 1}/${maxAttempts} in ${(delayMs / 1000).toFixed(1)}s...`,
+        });
+      },
+      onModelFallback: ({ failedModel, nextModel }) => {
+        onEvent?.({
+          type: "log",
+          stage: "ai_think",
+          status: "warning",
+          title: `${failedModel} unavailable (503) after retries — falling back to ${nextModel}...`,
+        });
+      },
+    }
+  );
+  const initialRes = initialCall.result;
+  let modelUsed = initialCall.modelUsed;
+  let usedFallback = initialCall.usedFallback;
   totalUsage = addUsage(totalUsage, initialRes.callUsage);
 
   if (!initialRes.text.trim()) {
@@ -772,16 +1217,62 @@ Instructions:
 Return the corrected complete Blueprint JSON.`;
 
     try {
-      const repairRes = await streamGeminiJson({
-        ai,
-        model,
-        contents: [{ text: repairPrompt }],
-        thinkingLevel: ThinkingLevel.HIGH,
-        phase: "repair",
-        baseUsage: totalUsage,
-        onEvent,
-        abortSignal,
-      });
+      const repairThinkingLevel = getThinkingLevelForRequest(
+        params.mode,
+        "repair"
+      );
+      const repairModelChain = [
+        modelUsed,
+        ...modelChain.filter((m) => m !== modelUsed),
+      ];
+      const repairCall = await executeWithModelFallback(
+        (candidateModel) =>
+          streamGeminiJson({
+            ai,
+            model: candidateModel,
+            contents: [{ text: repairPrompt }],
+            thinkingLevel: repairThinkingLevel,
+            phase: "repair",
+            baseUsage: totalUsage,
+            onEvent,
+            abortSignal,
+          }),
+        {
+          models: repairModelChain,
+          abortSignal,
+          ...params.retryOptions,
+          onRetry: ({
+            model: retryingModel,
+            attempt,
+            maxAttempts,
+            delayMs,
+            error,
+          }) => {
+            const status = extractHttpStatus(error);
+            const reason =
+              status === 429
+                ? "rate limited (429)"
+                : "experiencing high demand (503)";
+            onEvent?.({
+              type: "log",
+              stage: "ai_repair",
+              status: "warning",
+              title: `${retryingModel} ${reason} during repair — retrying attempt ${attempt + 1}/${maxAttempts} in ${(delayMs / 1000).toFixed(1)}s...`,
+            });
+          },
+          onModelFallback: ({ failedModel, nextModel }) => {
+            onEvent?.({
+              type: "log",
+              stage: "ai_repair",
+              status: "warning",
+              title: `${failedModel} unavailable (503) during repair — falling back to ${nextModel}...`,
+            });
+          },
+        }
+      );
+      const repairRes = repairCall.result;
+      modelUsed = repairCall.modelUsed;
+      usedFallback = usedFallback || repairCall.modelUsed !== primaryModel;
       totalUsage = addUsage(totalUsage, repairRes.callUsage);
 
       if (repairRes.text.trim()) {
@@ -830,15 +1321,23 @@ Return the corrected complete Blueprint JSON.`;
     usage: totalUsage,
   });
 
+  const finalizeDetails: string[] = [];
+  if (usedFallback) {
+    finalizeDetails.push(`Fallback model ${modelUsed}`);
+  }
+  if (totalUsage.totalTokens > 0) {
+    finalizeDetails.push(
+      `Used ${totalUsage.totalTokens.toLocaleString("en-US")} tokens across ${totalUsage.apiCalls} call(s)`
+    );
+  }
+
   onEvent?.({
     type: "log",
     stage: "finalize",
     status: "done",
     title: `Ready: ${blueprint.metadata.name} (${blueprint.metadata.overallWidthMm}×${blueprint.metadata.overallDepthMm}×${blueprint.metadata.overallHeightMm} mm)`,
     detail:
-      totalUsage.totalTokens > 0
-        ? `Used ${totalUsage.totalTokens.toLocaleString("en-US")} tokens across ${totalUsage.apiCalls} call(s)`
-        : undefined,
+      finalizeDetails.length > 0 ? finalizeDetails.join(" · ") : undefined,
   });
 
   return {
@@ -847,5 +1346,7 @@ Return the corrected complete Blueprint JSON.`;
     repaired,
     initialErrorCount,
     usage: totalUsage,
+    modelUsed,
+    usedFallback,
   };
 }

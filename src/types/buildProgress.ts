@@ -12,11 +12,15 @@ export type BuildStageId =
 export type BuildLogStatus = "running" | "done" | "warning" | "error" | "info";
 
 export type BuildErrorCode =
+  | "service_unavailable"
   | "quota_exhausted"
   | "rate_limited"
   | "invalid_api_key"
   | "cancelled"
   | "api_error";
+
+export const SERVICE_UNAVAILABLE_USER_MESSAGE =
+  "AI servers are temporarily busy—please click Generate again in a few seconds";
 
 export interface TokenUsage {
   promptTokens: number;
@@ -62,6 +66,7 @@ export interface BuildStreamMetrics {
 export interface BuildErrorInfo {
   code: BuildErrorCode;
   message: string;
+  status?: number;
   retryAfterSec?: number;
   details?: string;
 }
@@ -73,6 +78,7 @@ export interface GenerateResultPayload {
   initialErrorCount: number;
   engine: "gemini" | "local_parametric";
   model?: string;
+  usedFallback?: boolean;
   usage?: TokenUsage;
   note?: string;
 }

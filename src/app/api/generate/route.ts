@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
+  buildGeminiModelFallbackChain,
   classifyGeminiError,
   DEFAULT_GEMINI_MODEL,
   generateOrRefineWithGemini,
@@ -34,9 +35,13 @@ function parseDataUrl(dataUrl?: string): { base64?: string; mimeType?: string } 
 }
 
 export async function GET() {
+  const fallbackModels = buildGeminiModelFallbackChain(
+    process.env.GEMINI_MODEL
+  );
   return NextResponse.json({
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    model: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
+    model: fallbackModels[0] || DEFAULT_GEMINI_MODEL,
+    fallbackModels,
   });
 }
 
@@ -76,7 +81,6 @@ export async function POST(req: NextRequest) {
     const apiKey = !forceLocal
       ? headerKey || process.env.GEMINI_API_KEY
       : undefined;
-    const activeModel = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
     const wantsStream =
       Boolean(stream) ||
       (req.headers.get("accept") || "").includes("application/x-ndjson");
@@ -129,7 +133,8 @@ export async function POST(req: NextRequest) {
                 payload: {
                   ...result,
                   engine: "gemini",
-                  model: activeModel,
+                  model: result.modelUsed,
+                  usedFallback: result.usedFallback,
                 },
               });
             } else {
@@ -259,18 +264,23 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({
           ...result,
           engine: "gemini",
-          model: activeModel,
+          model: result.modelUsed,
+          usedFallback: result.usedFallback,
         });
       } catch (err) {
         const errorInfo = classifyGeminiError(err);
         const status =
-          errorInfo.code === "quota_exhausted" ||
-          errorInfo.code === "rate_limited"
+          errorInfo.code === "service_unavailable"
+            ? 503
+            : errorInfo.code === "quota_exhausted" ||
+              errorInfo.code === "rate_limited"
             ? 429
             : errorInfo.code === "invalid_api_key"
             ? 401
             : errorInfo.code === "cancelled"
             ? 499
+            : errorInfo.status === 400
+            ? 400
             : 502;
         return NextResponse.json(
           {

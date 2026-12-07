@@ -478,12 +478,14 @@ export default function BuildProgressLog({
         </div>
       )}
 
-      {/* Non-quota API Error Alert */}
+      {/* Non-quota API Error Alert (503 busy banner is rendered cleanly in PromptSidebar) */}
       {!isGenerating &&
         lastError &&
         lastError.code !== "cancelled" &&
         lastError.code !== "quota_exhausted" &&
-        lastError.code !== "rate_limited" && (
+        lastError.code !== "rate_limited" &&
+        lastError.code !== "service_unavailable" &&
+        lastError.status !== 503 && (
           <div
             role="alert"
             className="rounded-xl border border-red-200 bg-red-50 p-2.5 text-[11px] text-red-900 flex items-start gap-2"

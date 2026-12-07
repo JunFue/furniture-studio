@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
+import { ThinkingLevel } from "@google/genai";
 import { NextRequest } from "next/server";
 import { GET, POST } from "../src/app/api/generate/route";
 import { computeBOM } from "../src/lib/bom";
 import { optimizeCutList } from "../src/lib/cutListOptimizer";
-import { classifyGeminiError } from "../src/lib/gemini";
+import {
+  buildGeminiModelFallbackChain,
+  classifyGeminiError,
+  computeBackoffDelayMs,
+  executeWithModelFallback,
+  generateOrRefineWithGemini,
+  getThinkingLevelForRequest,
+  isRetryableTransientError,
+  retryWithBackoff,
+  type GeminiClientLike,
+} from "../src/lib/gemini";
 import { generateOrRefineLocalParametric } from "../src/lib/parametricFallback";
 import { PRESET_LIST } from "../src/lib/presets";
 import { validateBlueprint } from "../src/lib/validator";
-import type { GenerateStreamEvent } from "../src/types/buildProgress";
+import {
+  SERVICE_UNAVAILABLE_USER_MESSAGE,
+  type GenerateStreamEvent,
+} from "../src/types/buildProgress";
 import { FurnitureBlueprintSchema, type FurnitureBlueprint } from "../src/types/furniture";
 
 console.log("=== JoineryLab Core Engine Verification ===\n");
@@ -431,6 +445,272 @@ async function verifyApiRoute() {
   assert.equal(resultEvent.payload.blueprint.metadata.overallWidthMm, 1900);
   assert.equal(resultEvent.payload.validation.summary.errors, 0);
   console.log(`[PASS] Streaming NDJSON /api/generate emitted ${events.length} events and finalized cleanly.`);
+
+  // 8. 503 UNAVAILABLE classification & friendly message verification
+  const raw503JsonErr = Object.assign(
+    new Error(
+      '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}'
+    ),
+    { status: 503 }
+  );
+  const classified503 = classifyGeminiError(raw503JsonErr);
+  assert.equal(classified503.code, "service_unavailable");
+  assert.equal(classified503.status, 503);
+  assert.equal(classified503.message, SERVICE_UNAVAILABLE_USER_MESSAGE);
+  assert.ok(
+    !classified503.message.includes('{"error"'),
+    "Friendly 503 message must never expose raw JSON"
+  );
+
+  // 9. Exponential backoff with jitter (retries ONLY 503/429, never 400/401)
+  assert.equal(computeBackoffDelayMs(0, 1500, () => 0.5), 1500);
+  assert.equal(computeBackoffDelayMs(1, 1500, () => 0.5), 3000);
+  assert.equal(computeBackoffDelayMs(2, 1500, () => 0.5), 6000);
+  const jitterLow = computeBackoffDelayMs(0, 1500, () => 0);
+  const jitterHigh = computeBackoffDelayMs(0, 1500, () => 1);
+  assert.ok(jitterLow >= 1200 && jitterHigh <= 1800 && jitterLow < jitterHigh, "Jitter must vary within +/-20%");
+
+  const err400 = Object.assign(new Error('{"error":{"code":400,"message":"Invalid argument"}}'), { status: 400 });
+  const err401 = Object.assign(new Error("401 UNAUTHENTICATED: API key not valid"), { status: 401 });
+  const err429 = Object.assign(new Error("429 Too Many Requests"), { status: 429 });
+  assert.equal(isRetryableTransientError(raw503JsonErr), true);
+  assert.equal(isRetryableTransientError(err429), true);
+  assert.equal(isRetryableTransientError(err400), false);
+  assert.equal(isRetryableTransientError(err401), false);
+
+  // 9a. 503 recovers on 3rd attempt with recorded exponential backoff delays
+  const recordedDelays: number[] = [];
+  let transient503Calls = 0;
+  const recovered = await retryWithBackoff(
+    async () => {
+      transient503Calls += 1;
+      if (transient503Calls < 3) throw raw503JsonErr;
+      return "ok-after-503";
+    },
+    {
+      maxAttempts: 3,
+      baseDelayMs: 1500,
+      randomFn: () => 0.5,
+      sleepFn: async (ms) => {
+        recordedDelays.push(ms);
+      },
+    }
+  );
+  assert.equal(recovered, "ok-after-503");
+  assert.equal(transient503Calls, 3);
+  assert.deepEqual(recordedDelays, [1500, 3000]);
+
+  // 9b. 429 retries up to 3 attempts
+  let transient429Calls = 0;
+  const recovered429 = await retryWithBackoff(
+    async () => {
+      transient429Calls += 1;
+      if (transient429Calls < 2) throw err429;
+      return "ok-after-429";
+    },
+    { maxAttempts: 3, sleepFn: async () => {} }
+  );
+  assert.equal(recovered429, "ok-after-429");
+  assert.equal(transient429Calls, 2);
+
+  // 9c. 400 and 401 NEVER retry
+  let calls400 = 0;
+  await assert.rejects(
+    retryWithBackoff(
+      async () => {
+        calls400 += 1;
+        throw err400;
+      },
+      { maxAttempts: 3, sleepFn: async () => {} }
+    )
+  );
+  assert.equal(calls400, 1, "400 Bad Request must never be retried");
+
+  let calls401 = 0;
+  await assert.rejects(
+    retryWithBackoff(
+      async () => {
+        calls401 += 1;
+        throw err401;
+      },
+      { maxAttempts: 3, sleepFn: async () => {} }
+    )
+  );
+  assert.equal(calls401, 1, "401 Unauthorized must never be retried");
+  console.log("[PASS] Exponential backoff with jitter verified (retries 503/429 up to 3 attempts, never retries 400/401).");
+
+  // 10. Automatic Model Fallback Chain (primary <-> gemini-3.5-flash-lite)
+  assert.deepEqual(buildGeminiModelFallbackChain(undefined), [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+  ]);
+  assert.deepEqual(buildGeminiModelFallbackChain("gemini-4-hydrogen"), [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+  ]);
+  assert.deepEqual(buildGeminiModelFallbackChain("gemini-3.5-flash-lite"), [
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+  ]);
+
+  // 10a. Forward fallback: gemini-4-hydrogen (3x 503) -> gemini-3.5-flash-lite (succeeds)
+  const attemptedForward: string[] = [];
+  const forwardFallback = await executeWithModelFallback(
+    async (model) => {
+      attemptedForward.push(model);
+      if (model === "gemini-4-hydrogen") throw raw503JsonErr;
+      return `served-by-${model}`;
+    },
+    {
+      models: buildGeminiModelFallbackChain("gemini-4-hydrogen"),
+      maxAttempts: 3,
+      sleepFn: async () => {},
+    }
+  );
+  assert.equal(forwardFallback.modelUsed, "gemini-3.5-flash-lite");
+  assert.equal(forwardFallback.usedFallback, true);
+  assert.deepEqual(attemptedForward, [
+    "gemini-4-hydrogen",
+    "gemini-4-hydrogen",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+  ]);
+
+  // 10b. Reverse fallback: gemini-3.5-flash-lite (3x 503) -> gemini-4-hydrogen (succeeds)
+  const attemptedReverse: string[] = [];
+  const reverseFallback = await executeWithModelFallback(
+    async (model) => {
+      attemptedReverse.push(model);
+      if (model === "gemini-3.5-flash-lite") throw raw503JsonErr;
+      return `served-by-${model}`;
+    },
+    {
+      models: buildGeminiModelFallbackChain("gemini-3.5-flash-lite"),
+      maxAttempts: 3,
+      sleepFn: async () => {},
+    }
+  );
+  assert.equal(reverseFallback.modelUsed, "gemini-4-hydrogen");
+  assert.equal(reverseFallback.usedFallback, true);
+  assert.equal(attemptedReverse.length, 4);
+
+  // 10c. Client error (401) must NOT fall back to secondary model
+  const attempted401: string[] = [];
+  await assert.rejects(
+    executeWithModelFallback(
+      async (model) => {
+        attempted401.push(model);
+        throw err401;
+      },
+      {
+        models: buildGeminiModelFallbackChain("gemini-4-hydrogen"),
+        maxAttempts: 3,
+        sleepFn: async () => {},
+      }
+    )
+  );
+  assert.deepEqual(attempted401, ["gemini-4-hydrogen"]);
+  console.log("[PASS] Automatic model fallback chain verified in both directions (and skipped on 400/401).");
+
+  // 11. Peak compute load thinkingLevel & end-to-end generateOrRefineWithGemini verification
+  assert.equal(getThinkingLevelForRequest("generate", "initial"), ThinkingLevel.MEDIUM);
+  assert.equal(getThinkingLevelForRequest("refine", "initial"), ThinkingLevel.LOW);
+  assert.equal(getThinkingLevelForRequest("generate", "repair"), ThinkingLevel.MEDIUM);
+  assert.equal(getThinkingLevelForRequest("refine", "repair"), ThinkingLevel.LOW);
+
+  const capturedCalls: Array<{ model: string; thinkingLevel: unknown }> = [];
+  const validBlueprintJson = JSON.stringify(PRESET_LIST[0].blueprint);
+  const makeMockStream = () =>
+    (async function* () {
+      yield {
+        text: validBlueprintJson,
+        usageMetadata: {
+          promptTokenCount: 120,
+          thoughtsTokenCount: 40,
+          candidatesTokenCount: 200,
+          totalTokenCount: 360,
+        },
+      };
+    })();
+
+  const mockClient: GeminiClientLike = {
+    models: {
+      generateContentStream: async (req: {
+        model: string;
+        config?: { thinkingConfig?: { thinkingLevel?: unknown } };
+      }) => {
+        capturedCalls.push({
+          model: req.model,
+          thinkingLevel: req.config?.thinkingConfig?.thinkingLevel,
+        });
+        if (req.model === "gemini-4-hydrogen") {
+          throw raw503JsonErr;
+        }
+        return makeMockStream();
+      },
+    } as unknown as GeminiClientLike["models"],
+  };
+
+  // End-to-end initial generation: 3x 503 on gemini-4-hydrogen -> falls back to gemini-3.5-flash-lite with MEDIUM thinking
+  const genRes = await generateOrRefineWithGemini({
+    prompt: "Build a walnut bookshelf",
+    mode: "generate",
+    apiKey: "test-key",
+    models: ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+    client: mockClient,
+    retryOptions: { sleepFn: async () => {} },
+  });
+  assert.equal(genRes.modelUsed, "gemini-3.5-flash-lite");
+  assert.equal(genRes.usedFallback, true);
+  assert.equal(capturedCalls.length, 4);
+  assert.ok(
+    capturedCalls.every((c) => c.thinkingLevel === ThinkingLevel.MEDIUM),
+    "Initial generation must use ThinkingLevel.MEDIUM"
+  );
+
+  // End-to-end follow-up edit ("refine"): uses ThinkingLevel.LOW
+  capturedCalls.length = 0;
+  const refineRes = await generateOrRefineWithGemini({
+    prompt: "Add an extra shelf",
+    mode: "refine",
+    currentBlueprint: PRESET_LIST[0].blueprint,
+    apiKey: "test-key",
+    models: ["gemini-3.5-flash-lite", "gemini-4-hydrogen"],
+    client: mockClient,
+    retryOptions: { sleepFn: async () => {} },
+  });
+  assert.equal(refineRes.modelUsed, "gemini-3.5-flash-lite");
+  assert.equal(refineRes.usedFallback, false);
+  assert.equal(capturedCalls.length, 1);
+  assert.equal(capturedCalls[0].thinkingLevel, ThinkingLevel.LOW);
+
+  // End-to-end total 503 exhaustion across all models in fallback chain
+  const always503Client: GeminiClientLike = {
+    models: {
+      generateContentStream: async () => {
+        throw raw503JsonErr;
+      },
+    } as unknown as GeminiClientLike["models"],
+  };
+  let caught503: unknown;
+  try {
+    await generateOrRefineWithGemini({
+      prompt: "Build a credenza",
+      mode: "generate",
+      apiKey: "test-key",
+      models: ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+      client: always503Client,
+      retryOptions: { sleepFn: async () => {} },
+    });
+  } catch (err) {
+    caught503 = err;
+  }
+  assert.ok(caught503, "Exhausting all retries and fallbacks must throw");
+  const final503Info = classifyGeminiError(caught503);
+  assert.equal(final503Info.code, "service_unavailable");
+  assert.equal(final503Info.status, 503);
+  assert.equal(final503Info.message, SERVICE_UNAVAILABLE_USER_MESSAGE);
+  console.log("[PASS] ThinkingLevel (MEDIUM/LOW), end-to-end 503 failover, and friendly 503 exhaustion verified.");
 }
 
 verifyApiRoute()

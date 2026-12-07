@@ -2,11 +2,13 @@
 
 import React, { useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRight,
   ImagePlus,
   Info,
   Layers,
   Loader2,
+  RefreshCw,
   Ruler,
   Sparkles,
   Square,
@@ -18,12 +20,13 @@ import BuildProgressLog, {
 } from "@/components/BuildProgressLog";
 import { compressReferenceImage } from "@/lib/imageUtils";
 import { PRESET_LIST } from "@/lib/presets";
-import type {
-  BuildErrorInfo,
-  BuildLogEntry,
-  BuildStreamMetrics,
-  DailyTokenUsageRecord,
-  TokenUsage,
+import {
+  SERVICE_UNAVAILABLE_USER_MESSAGE,
+  type BuildErrorInfo,
+  type BuildLogEntry,
+  type BuildStreamMetrics,
+  type DailyTokenUsageRecord,
+  type TokenUsage,
 } from "@/types/buildProgress";
 import {
   formatDim,
@@ -48,6 +51,7 @@ interface PromptSidebarProps {
   onScaleAnchorChange: (anchor: ScaleAnchor) => void;
   isGenerating: boolean;
   onSubmitPrompt: () => void;
+  onRetryGenerate?: () => void;
   onCancelBuild: () => void;
   selectedPartId: string | null;
   onSelectPart: (id: string | null) => void;
@@ -96,6 +100,7 @@ export default function PromptSidebar({
   onScaleAnchorChange,
   isGenerating,
   onSubmitPrompt,
+  onRetryGenerate,
   onCancelBuild,
   selectedPartId,
   onSelectPart,
@@ -477,6 +482,47 @@ export default function PromptSidebar({
               </div>
             </div>
           </div>
+
+          {/* Friendly 503 Busy Banner */}
+          {!isGenerating &&
+            (lastBuildError?.code === "service_unavailable" ||
+              lastBuildError?.status === 503) && (
+              <div
+                id="service-unavailable-banner"
+                role="alert"
+                className="mt-2.5 rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-2xs"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#92400E]">
+                      AI Servers Temporarily Busy
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[#78350F]">
+                      {SERVICE_UNAVAILABLE_USER_MESSAGE}
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <button
+                        id="retry-generate-503-btn"
+                        type="button"
+                        onClick={onRetryGenerate ?? onSubmitPrompt}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#B45309] px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-[#92400E]"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        Generate Again
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onRetryLocalEngine}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-[#78350F] transition hover:bg-amber-100/60"
+                      >
+                        Run Offline
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
           {/* Quick Prompt Chips */}
           <div className="mt-2 flex flex-wrap gap-1.5">

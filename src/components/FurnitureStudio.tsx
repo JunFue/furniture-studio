@@ -49,16 +49,17 @@ import {
   type StudioUserSettings,
 } from "@/lib/storage";
 import { validateBlueprint } from "@/lib/validator";
-import type {
-  BuildErrorInfo,
-  BuildLogEntry,
-  BuildLogStatus,
-  BuildStageId,
-  BuildStreamMetrics,
-  DailyTokenUsageRecord,
-  GenerateResultPayload,
-  GenerateStreamEvent,
-  TokenUsage,
+import {
+  SERVICE_UNAVAILABLE_USER_MESSAGE,
+  type BuildErrorInfo,
+  type BuildLogEntry,
+  type BuildLogStatus,
+  type BuildStageId,
+  type BuildStreamMetrics,
+  type DailyTokenUsageRecord,
+  type GenerateResultPayload,
+  type GenerateStreamEvent,
+  type TokenUsage,
 } from "@/types/buildProgress";
 import {
   formatDim,
@@ -414,8 +415,11 @@ export default function FurnitureStudio() {
           "success"
         );
       } else {
+        const usedModelLabel = result.model || geminiModel;
         showToast(
-          `Built "${nextBlueprint.metadata.name}" via Gemini (${geminiModel}).`,
+          result.usedFallback
+            ? `Built "${nextBlueprint.metadata.name}" via fallback model (${usedModelLabel}).`
+            : `Built "${nextBlueprint.metadata.name}" via Gemini (${usedModelLabel}).`,
           "success"
         );
       }
@@ -424,14 +428,33 @@ export default function FurnitureStudio() {
     const handleBuildError = (errInfo: BuildErrorInfo) => {
       if (errInfo.code === "cancelled" || controller.signal.aborted) return;
 
-      setLastBuildError(errInfo);
-      if (errInfo.code === "quota_exhausted" || errInfo.code === "rate_limited") {
-        setDailyUsage(markDailyQuotaExhausted(errInfo.message));
+      const isServiceUnavailable =
+        errInfo.code === "service_unavailable" || errInfo.status === 503;
+      const normalizedErr: BuildErrorInfo = isServiceUnavailable
+        ? {
+            ...errInfo,
+            code: "service_unavailable",
+            status: 503,
+            message: SERVICE_UNAVAILABLE_USER_MESSAGE,
+          }
+        : errInfo;
+
+      setLastBuildError(normalizedErr);
+      if (
+        normalizedErr.code === "quota_exhausted" ||
+        normalizedErr.code === "rate_limited"
+      ) {
+        setDailyUsage(markDailyQuotaExhausted(normalizedErr.message));
       }
-      appendBuildLog("finalize", "error", errInfo.message, errInfo.details);
+      const logDetail = isServiceUnavailable
+        ? "Temporary 503 high-demand spike after automatic retries & model fallback"
+        : normalizedErr.details;
+      appendBuildLog("finalize", "error", normalizedErr.message, logDetail);
       showToast(
-        errInfo.message,
-        errInfo.code === "quota_exhausted" || errInfo.code === "rate_limited"
+        normalizedErr.message,
+        normalizedErr.code === "quota_exhausted" ||
+          normalizedErr.code === "rate_limited" ||
+          isServiceUnavailable
           ? "warning"
           : "error"
       );
@@ -641,6 +664,14 @@ export default function FurnitureStudio() {
       }
 
       if (!data) {
+        if (res.status === 503) {
+          handleBuildError({
+            code: "service_unavailable",
+            status: 503,
+            message: SERVICE_UNAVAILABLE_USER_MESSAGE,
+          });
+          return;
+        }
         if (!geminiAvailable) {
           appendBuildLog(
             "prepare",
@@ -652,6 +683,7 @@ export default function FurnitureStudio() {
         }
         handleBuildError({
           code: "api_error",
+          status: res.status,
           message: `Unexpected non-JSON server response (${res.status}): ${rawText.slice(0, 120)}`,
         });
         return;
@@ -660,18 +692,29 @@ export default function FurnitureStudio() {
       if (!res.ok) {
         const errInfo = data.errorInfo as BuildErrorInfo | undefined;
         handleBuildError(
-          errInfo ?? {
-            code: res.status === 429 ? "quota_exhausted" : "api_error",
-            message:
-              typeof data.error === "string"
-                ? data.error
-                : "Blueprint generation failed",
-          }
+          errInfo ??
+            (res.status === 503
+              ? {
+                  code: "service_unavailable",
+                  status: 503,
+                  message: SERVICE_UNAVAILABLE_USER_MESSAGE,
+                }
+              : {
+                  code: res.status === 429 ? "quota_exhausted" : "api_error",
+                  status: res.status,
+                  message:
+                    typeof data.error === "string"
+                      ? data.error
+                      : "Blueprint generation failed",
+                })
         );
         return;
       }
 
       const payload = data as unknown as GenerateResultPayload;
+      if (payload.model) {
+        setBuildEngineLabel(payload.model);
+      }
       appendBuildLog(
         "finalize",
         "done",
@@ -682,12 +725,23 @@ export default function FurnitureStudio() {
       if (controller.signal.aborted) return;
       const message =
         err instanceof Error ? err.message : "Failed to generate blueprint.";
-      handleBuildError({
-        code: message.toLowerCase().includes("quota")
-          ? "quota_exhausted"
-          : "api_error",
-        message,
-      });
+      const lower = message.toLowerCase();
+      if (
+        lower.includes("503") ||
+        lower.includes("unavailable") ||
+        lower.includes("high demand")
+      ) {
+        handleBuildError({
+          code: "service_unavailable",
+          status: 503,
+          message: SERVICE_UNAVAILABLE_USER_MESSAGE,
+        });
+      } else {
+        handleBuildError({
+          code: lower.includes("quota") ? "quota_exhausted" : "api_error",
+          message,
+        });
+      }
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
@@ -936,6 +990,16 @@ export default function FurnitureStudio() {
             onScaleAnchorChange={setScaleAnchor}
             isGenerating={isGenerating}
             onSubmitPrompt={() => handleSubmitPrompt()}
+            onRetryGenerate={() => {
+              if (prompt.trim() || referenceImage) {
+                handleSubmitPrompt();
+              } else if (lastSubmittedPromptRef.current) {
+                handleSubmitPrompt(
+                  lastSubmittedPromptRef.current.prompt,
+                  lastSubmittedPromptRef.current.mode
+                );
+              }
+            }}
             onCancelBuild={handleCancelBuild}
             selectedPartId={selectedPartId}
             onSelectPart={setSelectedPartId}
