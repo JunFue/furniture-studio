@@ -9,11 +9,22 @@ import {
   Loader2,
   Ruler,
   Sparkles,
+  Square,
   Trash2,
   Wand2,
 } from "lucide-react";
+import BuildProgressLog, {
+  getActiveStageLabel,
+} from "@/components/BuildProgressLog";
 import { compressReferenceImage } from "@/lib/imageUtils";
 import { PRESET_LIST } from "@/lib/presets";
+import type {
+  BuildErrorInfo,
+  BuildLogEntry,
+  BuildStreamMetrics,
+  DailyTokenUsageRecord,
+  TokenUsage,
+} from "@/types/buildProgress";
 import {
   formatDim,
   type FurnitureBlueprint,
@@ -37,10 +48,26 @@ interface PromptSidebarProps {
   onScaleAnchorChange: (anchor: ScaleAnchor) => void;
   isGenerating: boolean;
   onSubmitPrompt: () => void;
+  onCancelBuild: () => void;
   selectedPartId: string | null;
   onSelectPart: (id: string | null) => void;
   history: PromptHistoryItem[];
   geminiAvailable: boolean;
+  buildLogs: BuildLogEntry[];
+  buildMetrics: BuildStreamMetrics | null;
+  buildThought: string;
+  buildStartedAt: number | null;
+  buildDurationMs: number | null;
+  buildEngineLabel: string;
+  liveUsage: TokenUsage | null;
+  lastBuildUsage: TokenUsage | null;
+  dailyUsage: DailyTokenUsageRecord;
+  lastBuildError: BuildErrorInfo | null;
+  overlayMinimized: boolean;
+  onExpandOverlay: () => void;
+  onRetryLocalEngine: () => void;
+  onOpenSettings: () => void;
+  onResetDailyUsage: () => void;
 }
 
 const REFINE_CHIPS = [
@@ -69,10 +96,26 @@ export default function PromptSidebar({
   onScaleAnchorChange,
   isGenerating,
   onSubmitPrompt,
+  onCancelBuild,
   selectedPartId,
   onSelectPart,
   history,
   geminiAvailable,
+  buildLogs,
+  buildMetrics,
+  buildThought,
+  buildStartedAt,
+  buildDurationMs,
+  buildEngineLabel,
+  liveUsage,
+  lastBuildUsage,
+  dailyUsage,
+  lastBuildError,
+  overlayMinimized,
+  onExpandOverlay,
+  onRetryLocalEngine,
+  onOpenSettings,
+  onResetDailyUsage,
 }: PromptSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -389,36 +432,49 @@ export default function PromptSidebar({
               }
               className="w-full resize-none bg-transparent text-xs leading-relaxed text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none"
             />
-            <div className="mt-2 flex items-center justify-between border-t border-[#F0ECE3] pt-2">
-              <span className="text-[10px] text-[#78716C]">
+            <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#F0ECE3] pt-2">
+              <span className="truncate text-[10px] text-[#78716C]">
                 {geminiAvailable
-                  ? "Gemini Vision + Validator"
+                  ? "Gemini 4 Hydrogen + Validator"
                   : "Local Parametric Engine"}
               </span>
-              <button
-                id="submit-prompt-btn"
-                type="button"
-                disabled={isGenerating || (!prompt.trim() && !referenceImage)}
-                onClick={onSubmitPrompt}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#B45309] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#92400E] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {isGenerating ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Building…
-                  </>
-                ) : mode === "refine" ? (
-                  <>
-                    <Wand2 className="h-3.5 w-3.5" />
-                    Apply Refinement
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Build Blueprint
-                  </>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {isGenerating && (
+                  <button
+                    id="cancel-prompt-btn"
+                    type="button"
+                    onClick={onCancelBuild}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-100"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    Cancel
+                  </button>
                 )}
-              </button>
+                <button
+                  id="submit-prompt-btn"
+                  type="button"
+                  disabled={isGenerating || (!prompt.trim() && !referenceImage)}
+                  onClick={onSubmitPrompt}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#B45309] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#92400E] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isGenerating ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {getActiveStageLabel(buildLogs)}
+                    </>
+                  ) : mode === "refine" ? (
+                    <>
+                      <Wand2 className="h-3.5 w-3.5" />
+                      Apply Refinement
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Build Blueprint
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -436,6 +492,30 @@ export default function PromptSidebar({
               </button>
             ))}
           </div>
+        </section>
+
+        {/* Streaming Build Progress, Quota Status & Token Usage */}
+        <section>
+          <BuildProgressLog
+            variant="compact"
+            isGenerating={isGenerating}
+            logs={buildLogs}
+            metrics={buildMetrics}
+            thoughtText={buildThought}
+            startedAt={buildStartedAt}
+            durationMs={buildDurationMs}
+            engineLabel={buildEngineLabel}
+            liveUsage={liveUsage}
+            lastBuildUsage={lastBuildUsage}
+            dailyUsage={dailyUsage}
+            lastError={lastBuildError}
+            overlayMinimized={overlayMinimized}
+            onExpandOverlay={onExpandOverlay}
+            onCancel={onCancelBuild}
+            onRetryLocalEngine={onRetryLocalEngine}
+            onOpenSettings={onOpenSettings}
+            onResetDailyUsage={onResetDailyUsage}
+          />
         </section>
 
         {/* Inferred Scale Note Banner */}

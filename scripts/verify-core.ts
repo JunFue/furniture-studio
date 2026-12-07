@@ -3,9 +3,11 @@ import { NextRequest } from "next/server";
 import { GET, POST } from "../src/app/api/generate/route";
 import { computeBOM } from "../src/lib/bom";
 import { optimizeCutList } from "../src/lib/cutListOptimizer";
+import { classifyGeminiError } from "../src/lib/gemini";
 import { generateOrRefineLocalParametric } from "../src/lib/parametricFallback";
 import { PRESET_LIST } from "../src/lib/presets";
 import { validateBlueprint } from "../src/lib/validator";
+import type { GenerateStreamEvent } from "../src/types/buildProgress";
 import { FurnitureBlueprintSchema, type FurnitureBlueprint } from "../src/types/furniture";
 
 console.log("=== JoineryLab Core Engine Verification ===\n");
@@ -366,6 +368,69 @@ async function verifyApiRoute() {
   assert.equal(postJson.validation.summary.errors, 0);
   assert.equal(postJson.engine, "local_parametric");
   console.log("[PASS] Direct /api/generate GET & POST verification passed cleanly.");
+
+  // 6. classifyGeminiError checks (quota exhaustion, rate limit, abort, invalid key)
+  const quotaErr = classifyGeminiError(
+    new Error(
+      "429 RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'GenerateContentRequestsPerDayFreeTier'"
+    )
+  );
+  assert.equal(quotaErr.code, "quota_exhausted");
+
+  const rateErr = classifyGeminiError(
+    new Error("429 Rate limit exceeded per minute. Please retry in 18s.")
+  );
+  assert.equal(rateErr.code, "rate_limited");
+  assert.equal(rateErr.retryAfterSec, 18);
+
+  const cancelErr = classifyGeminiError(
+    new DOMException("The operation was aborted", "AbortError")
+  );
+  assert.equal(cancelErr.code, "cancelled");
+
+  const keyErr = classifyGeminiError(
+    new Error("401 API_KEY_INVALID: API key not valid")
+  );
+  assert.equal(keyErr.code, "invalid_api_key");
+  console.log("[PASS] Quota exhaustion, rate limit, cancellation & API key classification verified.");
+
+  // 7. NDJSON streaming /api/generate verification
+  const streamReq = new NextRequest("http://localhost:3000/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt: "Make it 30cm wider, add a middle divider, and switch to 12mm plywood",
+      mode: "refine",
+      currentBlueprint: tvBase,
+      stream: true,
+    }),
+  });
+  const streamRes = await POST(streamReq);
+  assert.equal(streamRes.status, 200, "Streaming POST /api/generate must return 200");
+  assert.ok(
+    (streamRes.headers.get("content-type") || "").includes("application/x-ndjson"),
+    "Streaming response must set application/x-ndjson"
+  );
+  const ndjsonText = await streamRes.text();
+  const events = ndjsonText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as GenerateStreamEvent);
+
+  const stages = events
+    .filter((e): e is Extract<GenerateStreamEvent, { type: "log" }> => e.type === "log")
+    .map((e) => e.stage);
+  for (const expected of ["prepare", "ai_stream", "schema_parse", "validate", "finalize"] as const) {
+    assert.ok(stages.includes(expected), `Stream must emit log stage "${expected}"`);
+  }
+  const resultEvent = events.find(
+    (e): e is Extract<GenerateStreamEvent, { type: "result" }> => e.type === "result"
+  );
+  assert.ok(resultEvent, "Stream must emit terminal result event");
+  assert.equal(resultEvent.payload.blueprint.metadata.overallWidthMm, 1900);
+  assert.equal(resultEvent.payload.validation.summary.errors, 0);
+  console.log(`[PASS] Streaming NDJSON /api/generate emitted ${events.length} events and finalized cleanly.`);
 }
 
 verifyApiRoute()

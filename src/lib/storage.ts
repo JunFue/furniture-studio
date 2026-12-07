@@ -1,3 +1,7 @@
+import type {
+  DailyTokenUsageRecord,
+  TokenUsage,
+} from "@/types/buildProgress";
 import type { SavedProject } from "@/types/furniture";
 
 export interface ProjectRepository {
@@ -9,6 +13,7 @@ export interface ProjectRepository {
 
 const PROJECTS_KEY = "joinerylab:projects:v1";
 const SETTINGS_KEY = "joinerylab:settings:v1";
+const USAGE_KEY = "joinerylab:usage:v1";
 
 export interface StudioUserSettings {
   customGeminiApiKey: string;
@@ -109,3 +114,92 @@ export function saveStudioSettings(settings: StudioUserSettings): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 }
+
+function todayDateKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function emptyDailyUsage(dateKey = todayDateKey()): DailyTokenUsageRecord {
+  return {
+    dateKey,
+    promptTokens: 0,
+    thoughtsTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+    apiCalls: 0,
+  };
+}
+
+export function loadDailyTokenUsage(): DailyTokenUsageRecord {
+  const today = todayDateKey();
+  if (typeof window === "undefined") return emptyDailyUsage(today);
+  try {
+    const raw = window.localStorage.getItem(USAGE_KEY);
+    if (!raw) return emptyDailyUsage(today);
+    const parsed = JSON.parse(raw) as Partial<DailyTokenUsageRecord>;
+    if (parsed.dateKey !== today) {
+      const fresh = emptyDailyUsage(today);
+      window.localStorage.setItem(USAGE_KEY, JSON.stringify(fresh));
+      return fresh;
+    }
+    return {
+      dateKey: today,
+      promptTokens: Number(parsed.promptTokens) || 0,
+      thoughtsTokens: Number(parsed.thoughtsTokens) || 0,
+      outputTokens: Number(parsed.outputTokens) || 0,
+      cachedTokens: Number(parsed.cachedTokens) || 0,
+      totalTokens: Number(parsed.totalTokens) || 0,
+      apiCalls: Number(parsed.apiCalls) || 0,
+      quotaExhaustedAt:
+        typeof parsed.quotaExhaustedAt === "string"
+          ? parsed.quotaExhaustedAt
+          : undefined,
+      quotaMessage:
+        typeof parsed.quotaMessage === "string"
+          ? parsed.quotaMessage
+          : undefined,
+    };
+  } catch {
+    return emptyDailyUsage(today);
+  }
+}
+
+export function recordDailyTokenUsage(usage: TokenUsage): DailyTokenUsageRecord {
+  const current = loadDailyTokenUsage();
+  const next: DailyTokenUsageRecord = {
+    dateKey: current.dateKey,
+    promptTokens: current.promptTokens + usage.promptTokens,
+    thoughtsTokens: current.thoughtsTokens + usage.thoughtsTokens,
+    outputTokens: current.outputTokens + usage.outputTokens,
+    cachedTokens: current.cachedTokens + usage.cachedTokens,
+    totalTokens: current.totalTokens + usage.totalTokens,
+    apiCalls: current.apiCalls + Math.max(1, usage.apiCalls),
+  };
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(USAGE_KEY, JSON.stringify(next));
+  }
+  return next;
+}
+
+export function markDailyQuotaExhausted(message: string): DailyTokenUsageRecord {
+  const current = loadDailyTokenUsage();
+  const next: DailyTokenUsageRecord = {
+    ...current,
+    quotaExhaustedAt: new Date().toISOString(),
+    quotaMessage: message,
+  };
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(USAGE_KEY, JSON.stringify(next));
+  }
+  return next;
+}
+
+export function resetDailyTokenUsage(): DailyTokenUsageRecord {
+  const fresh = emptyDailyUsage();
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(USAGE_KEY, JSON.stringify(fresh));
+  }
+  return fresh;
+}
+

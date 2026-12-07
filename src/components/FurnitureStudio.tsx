@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import AssemblyGuide from "@/components/AssemblyGuide";
 import BomView from "@/components/BomView";
+import BuildProgressLog from "@/components/BuildProgressLog";
 import CutListVisualizer from "@/components/CutListVisualizer";
 import ProjectLibraryModal from "@/components/ProjectLibraryModal";
 import PromptSidebar from "@/components/PromptSidebar";
@@ -37,12 +38,28 @@ import {
 import { generateOrRefineLocalParametric } from "@/lib/parametricFallback";
 import { getPresetBlueprint, PRESET_LIST } from "@/lib/presets";
 import {
+  emptyDailyUsage,
   getProjectRepository,
+  loadDailyTokenUsage,
   loadStudioSettings,
+  markDailyQuotaExhausted,
+  recordDailyTokenUsage,
+  resetDailyTokenUsage,
   saveStudioSettings,
   type StudioUserSettings,
 } from "@/lib/storage";
 import { validateBlueprint } from "@/lib/validator";
+import type {
+  BuildErrorInfo,
+  BuildLogEntry,
+  BuildLogStatus,
+  BuildStageId,
+  BuildStreamMetrics,
+  DailyTokenUsageRecord,
+  GenerateResultPayload,
+  GenerateStreamEvent,
+  TokenUsage,
+} from "@/types/buildProgress";
 import {
   formatDim,
   type FurnitureBlueprint,
@@ -110,12 +127,36 @@ export default function FurnitureStudio() {
   });
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
   const [geminiModel, setGeminiModel] = useState("gemini-4-hydrogen");
+
+  // Streaming build progress log, token usage, quota state & cancellation
+  const [buildLogs, setBuildLogs] = useState<BuildLogEntry[]>([]);
+  const [buildMetrics, setBuildMetrics] = useState<BuildStreamMetrics | null>(null);
+  const [buildThought, setBuildThought] = useState("");
+  const [buildStartedAt, setBuildStartedAt] = useState<number | null>(null);
+  const [buildDurationMs, setBuildDurationMs] = useState<number | null>(null);
+  const [buildEngineLabel, setBuildEngineLabel] = useState("gemini-4-hydrogen");
+  const [liveUsage, setLiveUsage] = useState<TokenUsage | null>(null);
+  const [lastBuildUsage, setLastBuildUsage] = useState<TokenUsage | null>(null);
+  const [dailyUsage, setDailyUsage] = useState<DailyTokenUsageRecord>(() =>
+    emptyDailyUsage()
+  );
+  const [lastBuildError, setLastBuildError] = useState<BuildErrorInfo | null>(
+    null
+  );
+  const [overlayMinimized, setOverlayMinimized] = useState(false);
+
   const [toast, setToast] = useState<{
     message: string;
     tone: "info" | "success" | "warning" | "error";
   } | null>(null);
 
   const viewportActionsRef = useRef<ViewportActions | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const buildStartedAtRef = useRef<number | null>(null);
+  const lastSubmittedPromptRef = useRef<{
+    prompt: string;
+    mode: "generate" | "refine";
+  } | null>(null);
 
   const showToast = useCallback(
     (message: string, tone: "info" | "success" | "warning" | "error" = "info") => {
@@ -134,10 +175,11 @@ export default function FurnitureStudio() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Load saved projects, studio settings, and server Gemini status
+  // Load saved projects, studio settings, daily token usage, and server Gemini status
   useEffect(() => {
     Promise.resolve().then(() => {
       setStudioSettings(loadStudioSettings());
+      setDailyUsage(loadDailyTokenUsage());
     });
     getProjectRepository()
       .listProjects()
@@ -208,23 +250,124 @@ export default function FurnitureStudio() {
     }));
   };
 
-  const handleSubmitPrompt = async (overridePrompt?: string, overrideMode?: "generate" | "refine") => {
+  const appendBuildLog = useCallback(
+    (
+      stage: BuildStageId,
+      status: BuildLogStatus,
+      title: string,
+      detail?: string
+    ) => {
+      const now = Date.now();
+      const started = buildStartedAtRef.current ?? now;
+      setBuildLogs((prev) => {
+        const finalized = prev.map((entry) =>
+          entry.status === "running"
+            ? { ...entry, status: "done" as BuildLogStatus }
+            : entry
+        );
+        return [
+          ...finalized,
+          {
+            id: `log-${now}-${Math.random().toString(36).slice(2, 6)}`,
+            timestampMs: now,
+            elapsedMs: Math.max(0, now - started),
+            stage,
+            status,
+            title,
+            detail,
+          },
+        ];
+      });
+    },
+    []
+  );
+
+  const handleCancelBuild = useCallback(() => {
+    const controller = abortControllerRef.current;
+    if (!controller) return;
+    abortControllerRef.current = null;
+    controller.abort();
+
+    const now = Date.now();
+    const started = buildStartedAtRef.current ?? now;
+    setBuildDurationMs(Math.max(0, now - started));
+    setIsGenerating(false);
+    setOverlayMinimized(false);
+    setLastBuildError({
+      code: "cancelled",
+      message: "Build cancelled by user.",
+    });
+
+    setBuildLogs((prev) => {
+      const stopped = prev.map((entry) =>
+        entry.status === "running"
+          ? { ...entry, status: "warning" as BuildLogStatus }
+          : entry
+      );
+      return [
+        ...stopped,
+        {
+          id: `log-cancel-${now}`,
+          timestampMs: now,
+          elapsedMs: Math.max(0, now - started),
+          stage: "finalize",
+          status: "warning",
+          title: "Build cancelled by user — previous design preserved",
+        },
+      ];
+    });
+
+    showToast("Build cancelled — kept previous design.", "info");
+  }, [showToast]);
+
+  const handleSubmitPrompt = async (
+    overridePrompt?: string,
+    overrideMode?: "generate" | "refine",
+    options?: { forceLocal?: boolean }
+  ) => {
     const activePrompt = (overridePrompt ?? prompt).trim();
     const activeMode = overrideMode ?? mode;
     if (!activePrompt && !referenceImage) return;
 
+    const useLocalOnly =
+      Boolean(options?.forceLocal) || studioSettings.preferLocalEngine;
     const cleanAnchor =
       scaleAnchor.widthMm || scaleAnchor.depthMm || scaleAnchor.heightMm
         ? scaleAnchor
         : undefined;
 
-    const applyBlueprintResult = (result: {
-      blueprint: FurnitureBlueprint;
-      validationSummaryErrors?: number;
-      engine: "gemini" | "local_parametric";
-      repaired?: boolean;
-      initialErrorCount?: number;
-    }) => {
+    lastSubmittedPromptRef.current = { prompt: activePrompt, mode: activeMode };
+
+    // Abort any stray prior controller and initialize build console state
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const startTime = Date.now();
+    buildStartedAtRef.current = startTime;
+    setBuildStartedAt(startTime);
+    setBuildDurationMs(null);
+    setBuildLogs([]);
+    setBuildMetrics(null);
+    setBuildThought("");
+    setLiveUsage(null);
+    setLastBuildError(null);
+    setOverlayMinimized(false);
+    setBuildEngineLabel(
+      useLocalOnly || !geminiAvailable ? "Local Parametric" : geminiModel
+    );
+    setIsGenerating(true);
+
+    appendBuildLog(
+      "prepare",
+      "running",
+      activeMode === "refine"
+        ? "Preparing refinement prompt & current blueprint..."
+        : "Preparing parametric blueprint request...",
+      referenceImage ? "Multimodal reference image attached" : undefined
+    );
+
+    const applyBlueprintResult = (result: GenerateResultPayload) => {
       const nextBlueprint = result.blueprint;
       setBlueprint(nextBlueprint);
       setActivePresetKey(null);
@@ -232,6 +375,13 @@ export default function FurnitureStudio() {
       setActiveStep(null);
       setMode("refine");
       if (!overridePrompt) setPrompt("");
+
+      if (result.usage) {
+        setLastBuildUsage(result.usage);
+        setDailyUsage(recordDailyTokenUsage(result.usage));
+      } else {
+        setLastBuildUsage(null);
+      }
 
       setHistory((prev) => [
         {
@@ -253,9 +403,9 @@ export default function FurnitureStudio() {
           `Blueprint built & auto-repaired ${result.initialErrorCount ?? 0} geometry issue(s).`,
           "success"
         );
-      } else if ((result.validationSummaryErrors ?? 0) > 0) {
+      } else if ((result.validation?.summary?.errors ?? 0) > 0) {
         showToast(
-          `Blueprint generated with ${result.validationSummaryErrors} structural error(s) — check Validator.`,
+          `Blueprint generated with ${result.validation.summary.errors} structural error(s) — check Validator.`,
           "warning"
         );
       } else if (result.engine === "local_parametric") {
@@ -264,11 +414,54 @@ export default function FurnitureStudio() {
           "success"
         );
       } else {
-        showToast(`Built "${nextBlueprint.metadata.name}" via Gemini AI.`, "success");
+        showToast(
+          `Built "${nextBlueprint.metadata.name}" via Gemini (${geminiModel}).`,
+          "success"
+        );
       }
     };
 
-    const runLocalEngine = () => {
+    const handleBuildError = (errInfo: BuildErrorInfo) => {
+      if (errInfo.code === "cancelled" || controller.signal.aborted) return;
+
+      setLastBuildError(errInfo);
+      if (errInfo.code === "quota_exhausted" || errInfo.code === "rate_limited") {
+        setDailyUsage(markDailyQuotaExhausted(errInfo.message));
+      }
+      appendBuildLog("finalize", "error", errInfo.message, errInfo.details);
+      showToast(
+        errInfo.message,
+        errInfo.code === "quota_exhausted" || errInfo.code === "rate_limited"
+          ? "warning"
+          : "error"
+      );
+    };
+
+    const sleepTick = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+
+    const runLocalEngineStaged = async () => {
+      setBuildEngineLabel("Local Parametric");
+      if (controller.signal.aborted) return;
+
+      appendBuildLog(
+        "ai_stream",
+        "running",
+        "Computing deterministic board geometry & bay layout..."
+      );
+      await sleepTick(35);
+      if (controller.signal.aborted) return;
+
       const next = generateOrRefineLocalParametric({
         prompt: activePrompt,
         mode: activeMode,
@@ -276,36 +469,73 @@ export default function FurnitureStudio() {
         hasImage: Boolean(referenceImage),
         scaleAnchor: cleanAnchor,
       });
+
+      setBuildMetrics({
+        charsReceived: JSON.stringify(next).length,
+        detectedMaterials: next.materials.length,
+        detectedParts: next.parts.length,
+        detectedConnections: next.connections.length,
+        detectedSteps: next.assemblySteps.length,
+        currentSection: "assemblySteps",
+      });
+
+      appendBuildLog(
+        "schema_parse",
+        "done",
+        `Built ${next.parts.length} parts, ${next.materials.length} stock materials & ${next.connections.length} joints`
+      );
+
+      appendBuildLog(
+        "validate",
+        "running",
+        "Running AABB collision, grounding & span checks..."
+      );
+      await sleepTick(35);
+      if (controller.signal.aborted) return;
+
       const val = validateBlueprint(next);
+      appendBuildLog(
+        "validate",
+        val.summary.errors > 0 ? "warning" : "done",
+        `Structural checks passed (${val.summary.groundedPartCount}/${val.summary.totalPartCount} grounded, ${val.summary.warnings} warnings)`
+      );
+
+      appendBuildLog(
+        "finalize",
+        "done",
+        `Ready: ${next.metadata.name} (${next.metadata.overallWidthMm}×${next.metadata.overallDepthMm}×${next.metadata.overallHeightMm} mm)`
+      );
+
       applyBlueprintResult({
         blueprint: next,
-        validationSummaryErrors: val.summary.errors,
+        validation: val,
+        repaired: false,
+        initialErrorCount: 0,
         engine: "local_parametric",
+        model: "local-parametric",
       });
     };
 
-    setIsGenerating(true);
     try {
-      if (studioSettings.preferLocalEngine) {
-        runLocalEngine();
+      if (useLocalOnly) {
+        await runLocalEngineStaged();
         return;
       }
 
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
+        Accept: "application/x-ndjson, application/json",
       };
       if (studioSettings.customGeminiApiKey.trim()) {
         headers["x-gemini-api-key"] = studioSettings.customGeminiApiKey.trim();
       }
 
-      let rawText = "";
-      let resOk = false;
-      let resStatus = 0;
-
+      let res: Response;
       try {
-        const res = await fetch("/api/generate", {
+        res = await fetch("/api/generate", {
           method: "POST",
           headers,
+          signal: controller.signal,
           body: JSON.stringify({
             prompt: activePrompt,
             mode: activeMode,
@@ -313,18 +543,95 @@ export default function FurnitureStudio() {
             imageDataUrl: referenceImage?.dataUrl,
             scaleAnchor: cleanAnchor,
             forceLocal: false,
+            stream: true,
           }),
         });
-        resOk = res.ok;
-        resStatus = res.status;
-        rawText = await res.text();
       } catch (networkErr) {
+        if (controller.signal.aborted) return;
         if (!geminiAvailable) {
-          runLocalEngine();
+          appendBuildLog(
+            "prepare",
+            "info",
+            "Switched to in-browser Local Parametric Engine"
+          );
+          await runLocalEngineStaged();
           return;
         }
         throw networkErr;
       }
+
+      const contentType = res.headers.get("content-type") || "";
+
+      // Live NDJSON Streaming Path
+      if (contentType.includes("application/x-ndjson") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let receivedTerminal = false;
+
+        const dispatchEvent = (evt: GenerateStreamEvent) => {
+          if (controller.signal.aborted) return;
+          if (evt.type === "log") {
+            appendBuildLog(evt.stage, evt.status, evt.title, evt.detail);
+          } else if (evt.type === "thought") {
+            setBuildThought((prev) => prev + evt.text);
+          } else if (evt.type === "metrics") {
+            setBuildMetrics(evt.metrics);
+          } else if (evt.type === "usage") {
+            setLiveUsage(evt.usage);
+          } else if (evt.type === "result") {
+            receivedTerminal = true;
+            if (evt.payload.model) {
+              setBuildEngineLabel(evt.payload.model);
+            }
+            applyBlueprintResult(evt.payload);
+          } else if (evt.type === "error") {
+            receivedTerminal = true;
+            handleBuildError(evt.error);
+          }
+        };
+
+        while (true) {
+          if (controller.signal.aborted) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              dispatchEvent(JSON.parse(trimmed) as GenerateStreamEvent);
+            } catch {
+              // Ignore malformed partial line
+            }
+          }
+        }
+
+        if (buffer.trim()) {
+          try {
+            dispatchEvent(JSON.parse(buffer.trim()) as GenerateStreamEvent);
+          } catch {
+            // Ignore trailing incomplete chunk
+          }
+        }
+
+        if (!receivedTerminal && !controller.signal.aborted) {
+          handleBuildError({
+            code: "api_error",
+            message: "Generation stream ended unexpectedly before finishing.",
+          });
+        }
+        return;
+      }
+
+      // Fallback non-streaming JSON or proxy response
+      const rawText = await res.text();
+      if (controller.signal.aborted) return;
 
       let data: Record<string, unknown> | null = null;
       try {
@@ -335,44 +642,58 @@ export default function FurnitureStudio() {
 
       if (!data) {
         if (!geminiAvailable) {
-          runLocalEngine();
+          appendBuildLog(
+            "prepare",
+            "info",
+            "Switched to in-browser Local Parametric Engine"
+          );
+          await runLocalEngineStaged();
           return;
         }
-        throw new Error(
-          `Unexpected non-JSON server response (${resStatus}): ${rawText.slice(0, 120)}`
-        );
+        handleBuildError({
+          code: "api_error",
+          message: `Unexpected non-JSON server response (${res.status}): ${rawText.slice(0, 120)}`,
+        });
+        return;
       }
 
-      if (!resOk) {
-        throw new Error(
-          typeof data.error === "string"
-            ? data.error
-            : "Blueprint generation failed"
+      if (!res.ok) {
+        const errInfo = data.errorInfo as BuildErrorInfo | undefined;
+        handleBuildError(
+          errInfo ?? {
+            code: res.status === 429 ? "quota_exhausted" : "api_error",
+            message:
+              typeof data.error === "string"
+                ? data.error
+                : "Blueprint generation failed",
+          }
         );
+        return;
       }
 
-      const valObj = data.validation as
-        | { summary?: { errors?: number } }
-        | undefined;
-
-      applyBlueprintResult({
-        blueprint: data.blueprint as FurnitureBlueprint,
-        validationSummaryErrors: valObj?.summary?.errors ?? 0,
-        engine:
-          data.engine === "gemini" ? "gemini" : "local_parametric",
-        repaired: Boolean(data.repaired),
-        initialErrorCount:
-          typeof data.initialErrorCount === "number"
-            ? data.initialErrorCount
-            : 0,
-      });
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : "Failed to generate blueprint.",
-        "error"
+      const payload = data as unknown as GenerateResultPayload;
+      appendBuildLog(
+        "finalize",
+        "done",
+        `Ready: ${payload.blueprint.metadata.name}`
       );
+      applyBlueprintResult(payload);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const message =
+        err instanceof Error ? err.message : "Failed to generate blueprint.";
+      handleBuildError({
+        code: message.toLowerCase().includes("quota")
+          ? "quota_exhausted"
+          : "api_error",
+        message,
+      });
     } finally {
-      setIsGenerating(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setBuildDurationMs(Date.now() - startTime);
+        setIsGenerating(false);
+      }
     }
   };
 
@@ -615,10 +936,40 @@ export default function FurnitureStudio() {
             onScaleAnchorChange={setScaleAnchor}
             isGenerating={isGenerating}
             onSubmitPrompt={() => handleSubmitPrompt()}
+            onCancelBuild={handleCancelBuild}
             selectedPartId={selectedPartId}
             onSelectPart={setSelectedPartId}
             history={history}
             geminiAvailable={geminiAvailable}
+            buildLogs={buildLogs}
+            buildMetrics={buildMetrics}
+            buildThought={buildThought}
+            buildStartedAt={buildStartedAt}
+            buildDurationMs={buildDurationMs}
+            buildEngineLabel={buildEngineLabel}
+            liveUsage={liveUsage}
+            lastBuildUsage={lastBuildUsage}
+            dailyUsage={dailyUsage}
+            lastBuildError={lastBuildError}
+            overlayMinimized={overlayMinimized}
+            onExpandOverlay={() => setOverlayMinimized(false)}
+            onRetryLocalEngine={() => {
+              const last = lastSubmittedPromptRef.current;
+              const fallbackPrompt =
+                last?.prompt ||
+                prompt.trim() ||
+                "Improve current proportions and joinery";
+              const fallbackMode = last?.mode ?? mode;
+              handleSubmitPrompt(fallbackPrompt, fallbackMode, {
+                forceLocal: true,
+              });
+            }}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onResetDailyUsage={() => {
+              setDailyUsage(resetDailyTokenUsage());
+              setLastBuildError(null);
+              showToast("Reset daily token usage counter.", "info");
+            }}
           />
         </div>
 
@@ -745,6 +1096,25 @@ export default function FurnitureStudio() {
               )}
             </div>
 
+            {isGenerating && !overlayMinimized && (
+              <BuildProgressLog
+                variant="overlay"
+                isGenerating={isGenerating}
+                logs={buildLogs}
+                metrics={buildMetrics}
+                thoughtText={buildThought}
+                startedAt={buildStartedAt}
+                durationMs={buildDurationMs}
+                engineLabel={buildEngineLabel}
+                liveUsage={liveUsage}
+                lastBuildUsage={lastBuildUsage}
+                dailyUsage={dailyUsage}
+                lastError={lastBuildError}
+                onMinimizeOverlay={() => setOverlayMinimized(true)}
+                onCancel={handleCancelBuild}
+              />
+            )}
+
             {activeTab === "cutlist" && (
               <div className="relative z-20 h-full w-full bg-[#F7F5F0]">
                 <CutListVisualizer
@@ -845,6 +1215,7 @@ export default function FurnitureStudio() {
         onSave={(next) => {
           setStudioSettings(next);
           saveStudioSettings(next);
+          setLastBuildError(null);
           showToast("Studio AI settings updated.", "success");
         }}
       />

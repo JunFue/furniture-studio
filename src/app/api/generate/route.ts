@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { DEFAULT_GEMINI_MODEL, generateOrRefineWithGemini } from "@/lib/gemini";
+import {
+  classifyGeminiError,
+  DEFAULT_GEMINI_MODEL,
+  generateOrRefineWithGemini,
+} from "@/lib/gemini";
 import { generateOrRefineLocalParametric } from "@/lib/parametricFallback";
 import { validateBlueprint } from "@/lib/validator";
+import type { GenerateStreamEvent } from "@/types/buildProgress";
 import { FurnitureBlueprintSchema } from "@/types/furniture";
 
 const RequestSchema = z.object({
@@ -18,6 +23,7 @@ const RequestSchema = z.object({
     })
     .optional(),
   forceLocal: z.boolean().optional(),
+  stream: z.boolean().optional(),
 });
 
 function parseDataUrl(dataUrl?: string): { base64?: string; mimeType?: string } {
@@ -48,8 +54,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { prompt, mode, currentBlueprint, imageDataUrl, scaleAnchor, forceLocal } =
-      parsed.data;
+    const {
+      prompt,
+      mode,
+      currentBlueprint,
+      imageDataUrl,
+      scaleAnchor,
+      forceLocal,
+      stream,
+    } = parsed.data;
 
     if (!prompt.trim() && !imageDataUrl) {
       return NextResponse.json(
@@ -60,7 +73,175 @@ export async function POST(req: NextRequest) {
 
     const { base64, mimeType } = parseDataUrl(imageDataUrl);
     const headerKey = req.headers.get("x-gemini-api-key")?.trim();
-    const apiKey = !forceLocal ? headerKey || process.env.GEMINI_API_KEY : undefined;
+    const apiKey = !forceLocal
+      ? headerKey || process.env.GEMINI_API_KEY
+      : undefined;
+    const activeModel = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    const wantsStream =
+      Boolean(stream) ||
+      (req.headers.get("accept") || "").includes("application/x-ndjson");
+
+    if (wantsStream) {
+      const encoder = new TextEncoder();
+      const readable = new ReadableStream({
+        async start(controller) {
+          let closed = false;
+
+          const safeClose = () => {
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // Controller already closed
+              }
+            }
+          };
+
+          const emit = (event: GenerateStreamEvent) => {
+            if (closed || req.signal.aborted) return;
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+            } catch {
+              closed = true;
+            }
+          };
+
+          const onAbort = () => safeClose();
+          req.signal.addEventListener("abort", onAbort, { once: true });
+
+          try {
+            if (apiKey) {
+              const result = await generateOrRefineWithGemini({
+                prompt,
+                mode,
+                currentBlueprint,
+                imageBase64: base64,
+                imageMimeType: mimeType,
+                scaleAnchor,
+                apiKey,
+                onEvent: emit,
+                abortSignal: req.signal,
+              });
+
+              emit({
+                type: "result",
+                payload: {
+                  ...result,
+                  engine: "gemini",
+                  model: activeModel,
+                },
+              });
+            } else {
+              emit({
+                type: "log",
+                stage: "prepare",
+                status: "done",
+                title:
+                  mode === "refine"
+                    ? "Prepared local parametric refinement"
+                    : "Prepared local parametric generation",
+                detail: imageDataUrl
+                  ? "Reference scale constraints applied"
+                  : "Deterministic woodworking engine",
+              });
+
+              emit({
+                type: "log",
+                stage: "ai_stream",
+                status: "running",
+                title: "Computing board coordinates, bays & stock materials...",
+              });
+
+              const blueprint = generateOrRefineLocalParametric({
+                prompt,
+                mode,
+                currentBlueprint,
+                hasImage: Boolean(imageDataUrl),
+                scaleAnchor,
+              });
+
+              if (req.signal.aborted) {
+                safeClose();
+                return;
+              }
+
+              emit({
+                type: "metrics",
+                metrics: {
+                  charsReceived: JSON.stringify(blueprint).length,
+                  detectedMaterials: blueprint.materials.length,
+                  detectedParts: blueprint.parts.length,
+                  detectedConnections: blueprint.connections.length,
+                  detectedSteps: blueprint.assemblySteps.length,
+                  currentSection: "assemblySteps",
+                },
+              });
+
+              emit({
+                type: "log",
+                stage: "schema_parse",
+                status: "done",
+                title: `Built ${blueprint.parts.length} parts, ${blueprint.materials.length} materials & ${blueprint.connections.length} joints`,
+              });
+
+              emit({
+                type: "log",
+                stage: "validate",
+                status: "running",
+                title:
+                  "Running deterministic AABB collision, grounding & span checks...",
+              });
+
+              const validation = validateBlueprint(blueprint);
+
+              emit({
+                type: "log",
+                stage: "validate",
+                status: validation.summary.errors > 0 ? "warning" : "done",
+                title: `Structural checks passed (${validation.summary.groundedPartCount}/${validation.summary.totalPartCount} grounded, ${validation.summary.warnings} warnings)`,
+              });
+
+              emit({
+                type: "log",
+                stage: "finalize",
+                status: "done",
+                title: `Ready: ${blueprint.metadata.name} (${blueprint.metadata.overallWidthMm}×${blueprint.metadata.overallDepthMm}×${blueprint.metadata.overallHeightMm} mm)`,
+              });
+
+              emit({
+                type: "result",
+                payload: {
+                  blueprint,
+                  validation,
+                  repaired: false,
+                  initialErrorCount: 0,
+                  engine: "local_parametric",
+                  model: "local-parametric",
+                  note: "Running in Local Parametric Mode (add a Gemini API key in Settings or .env for live Gemini Vision AI).",
+                },
+              });
+            }
+          } catch (err) {
+            const errorInfo = classifyGeminiError(err);
+            if (errorInfo.code !== "cancelled" && !req.signal.aborted) {
+              emit({ type: "error", error: errorInfo });
+            }
+          } finally {
+            req.signal.removeEventListener("abort", onAbort);
+            safeClose();
+          }
+        },
+      });
+
+      return new Response(readable, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/x-ndjson; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+        },
+      });
+    }
 
     if (apiKey) {
       try {
@@ -72,18 +253,31 @@ export async function POST(req: NextRequest) {
           imageMimeType: mimeType,
           scaleAnchor,
           apiKey,
+          abortSignal: req.signal,
         });
 
         return NextResponse.json({
           ...result,
           engine: "gemini",
+          model: activeModel,
         });
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Gemini generation error";
+        const errorInfo = classifyGeminiError(err);
+        const status =
+          errorInfo.code === "quota_exhausted" ||
+          errorInfo.code === "rate_limited"
+            ? 429
+            : errorInfo.code === "invalid_api_key"
+            ? 401
+            : errorInfo.code === "cancelled"
+            ? 499
+            : 502;
         return NextResponse.json(
-          { error: `Gemini API error: ${message}` },
-          { status: 502 }
+          {
+            error: errorInfo.message,
+            errorInfo,
+          },
+          { status }
         );
       }
     }
@@ -103,10 +297,12 @@ export async function POST(req: NextRequest) {
       repaired: false,
       initialErrorCount: 0,
       engine: "local_parametric",
-      note: "Running in Local Parametric Mode (add a Gemini API key in Settings or .env.local for live Gemini Vision AI).",
+      model: "local-parametric",
+      note: "Running in Local Parametric Mode (add a Gemini API key in Settings or .env for live Gemini Vision AI).",
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unexpected server error";
+    const message =
+      err instanceof Error ? err.message : "Unexpected server error";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

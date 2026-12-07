@@ -10,6 +10,13 @@ import {
   formatValidationReportForAI,
   validateBlueprint,
 } from "@/lib/validator";
+import {
+  estimateHydrogenCostUsd,
+  type BuildErrorInfo,
+  type BuildStreamMetrics,
+  type GenerateStreamEvent,
+  type TokenUsage,
+} from "@/types/buildProgress";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 
@@ -226,6 +233,8 @@ export interface GeminiGenerateParams {
   imageMimeType?: string;
   scaleAnchor?: ScaleAnchor;
   apiKey: string;
+  onEvent?: (event: GenerateStreamEvent) => void;
+  abortSignal?: AbortSignal;
 }
 
 export interface GeminiGenerateResult {
@@ -233,6 +242,128 @@ export interface GeminiGenerateResult {
   validation: ValidationResult;
   repaired: boolean;
   initialErrorCount: number;
+  usage: TokenUsage;
+}
+
+function emptyUsage(): TokenUsage {
+  return {
+    promptTokens: 0,
+    thoughtsTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+    apiCalls: 0,
+    estimatedCostUsd: 0,
+  };
+}
+
+function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  const combined: TokenUsage = {
+    promptTokens: a.promptTokens + b.promptTokens,
+    thoughtsTokens: a.thoughtsTokens + b.thoughtsTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedTokens: a.cachedTokens + b.cachedTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+    apiCalls: a.apiCalls + b.apiCalls,
+  };
+  combined.estimatedCostUsd = estimateHydrogenCostUsd(combined);
+  return combined;
+}
+
+export function classifyGeminiError(err: unknown): BuildErrorInfo {
+  const errObj =
+    err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const errName = typeof errObj?.name === "string" ? errObj.name : "";
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === "string"
+      ? errObj.message
+      : String(err ?? "Unknown Gemini API error");
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    errName === "AbortError" ||
+    lower.includes("aborted") ||
+    lower.includes("build cancelled") ||
+    lower.includes("the operation was aborted")
+  ) {
+    return {
+      code: "cancelled",
+      message: "Build cancelled by user.",
+    };
+  }
+
+  const retryMatch =
+    rawMessage.match(/retry\s*(?:in|after)\s*(\d+(?:\.\d+)?)\s*s/i) ||
+    rawMessage.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  const retryAfterSec = retryMatch
+    ? Math.max(1, Math.ceil(parseFloat(retryMatch[1])))
+    : undefined;
+
+  const status = typeof errObj?.status === "number" ? errObj.status : undefined;
+  const isQuotaOr429 =
+    status === 429 ||
+    lower.includes("429") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota") ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests");
+
+  if (isQuotaOr429) {
+    const isShortRateLimit =
+      (lower.includes("perminute") ||
+        lower.includes("per minute") ||
+        lower.includes("rpm") ||
+        lower.includes("rate limit")) &&
+      !lower.includes("free_tier") &&
+      !lower.includes("freetier") &&
+      !lower.includes("perday") &&
+      !lower.includes("per day") &&
+      !lower.includes("daily") &&
+      !lower.includes("limit: 0");
+
+    if (isShortRateLimit) {
+      return {
+        code: "rate_limited",
+        retryAfterSec,
+        message: retryAfterSec
+          ? `Gemini API rate limit reached. Please retry in ~${retryAfterSec}s or switch to the offline Local Parametric Engine.`
+          : "Gemini API rate limit reached. Please wait a moment and retry, or switch to the offline Local Parametric Engine.",
+        details: rawMessage,
+      };
+    }
+
+    return {
+      code: "quota_exhausted",
+      retryAfterSec,
+      message:
+        "Free-tier Gemini token quota is exhausted (429 RESOURCE_EXHAUSTED). Switch to the Local Parametric Engine for instant offline builds, wait for your daily quota reset, or enter a different API key in Settings.",
+      details: rawMessage,
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("invalid api key") ||
+    lower.includes("api key not valid") ||
+    lower.includes("permission_denied")
+  ) {
+    return {
+      code: "invalid_api_key",
+      message:
+        "Gemini API key was rejected or lacks permission. Check your key in .env or Settings.",
+      details: rawMessage,
+    };
+  }
+
+  return {
+    code: "api_error",
+    message: rawMessage,
+    details: rawMessage,
+  };
 }
 
 function buildScaleAnchorText(scaleAnchor?: ScaleAnchor): string {
@@ -256,14 +387,279 @@ function parseBlueprintFromText(rawText: string): FurnitureBlueprint {
   return FurnitureBlueprintSchema.parse(normalized);
 }
 
+function countOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + needle.length;
+  }
+  return count;
+}
+
+function scanStreamMetrics(jsonBuffer: string): BuildStreamMetrics {
+  const idxMeta = jsonBuffer.indexOf('"metadata"');
+  const idxMat = jsonBuffer.indexOf('"materials"');
+  const idxParts = jsonBuffer.indexOf('"parts"');
+  const idxConn = jsonBuffer.indexOf('"connections"');
+  const idxSteps = jsonBuffer.indexOf('"assemblySteps"');
+
+  let currentSection: string | undefined;
+  const order: Array<[number, string]> = [
+    [idxMeta, "metadata"],
+    [idxMat, "materials"],
+    [idxParts, "parts"],
+    [idxConn, "connections"],
+    [idxSteps, "assemblySteps"],
+  ];
+  let maxIdx = -1;
+  for (const [idx, name] of order) {
+    if (idx > maxIdx) {
+      maxIdx = idx;
+      currentSection = name;
+    }
+  }
+
+  const matSlice =
+    idxMat >= 0
+      ? jsonBuffer.slice(idxMat, idxParts > idxMat ? idxParts : undefined)
+      : "";
+  const partsSlice =
+    idxParts >= 0
+      ? jsonBuffer.slice(idxParts, idxConn > idxParts ? idxConn : undefined)
+      : "";
+  const connSlice =
+    idxConn >= 0
+      ? jsonBuffer.slice(idxConn, idxSteps > idxConn ? idxSteps : undefined)
+      : "";
+  const stepsSlice = idxSteps >= 0 ? jsonBuffer.slice(idxSteps) : "";
+
+  return {
+    charsReceived: jsonBuffer.length,
+    detectedMaterials: countOccurrences(matSlice, '"stockLengthMm"'),
+    detectedParts: countOccurrences(partsSlice, '"materialId"'),
+    detectedConnections: countOccurrences(connSlice, '"jointType"'),
+    detectedSteps: countOccurrences(stepsSlice, '"stepNumber"'),
+    currentSection,
+  };
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException("Build cancelled by user.", "AbortError");
+  }
+}
+
+async function streamGeminiJson(params: {
+  ai: GoogleGenAI;
+  model: string;
+  contents: Array<
+    { text: string } | { inlineData: { data: string; mimeType: string } }
+  >;
+  thinkingLevel: ThinkingLevel;
+  phase: "initial" | "repair";
+  baseUsage: TokenUsage;
+  onEvent?: (event: GenerateStreamEvent) => void;
+  abortSignal?: AbortSignal;
+}): Promise<{ text: string; callUsage: TokenUsage }> {
+  const {
+    ai,
+    model,
+    contents,
+    thinkingLevel,
+    phase,
+    baseUsage,
+    onEvent,
+    abortSignal,
+  } = params;
+
+  throwIfAborted(abortSignal);
+
+  const stream = await ai.models.generateContentStream({
+    model,
+    contents,
+    config: {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      responseMimeType: "application/json",
+      responseJsonSchema: FURNITURE_RESPONSE_JSON_SCHEMA,
+      thinkingConfig: {
+        thinkingLevel,
+        includeThoughts: true,
+      },
+      abortSignal,
+    },
+  });
+
+  let jsonBuffer = "";
+  let thoughtStarted = false;
+  let streamStarted = false;
+  let lastScanAt = 0;
+  const seenSections = new Set<string>();
+
+  const callUsage: TokenUsage = {
+    promptTokens: 0,
+    thoughtsTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+    apiCalls: 1,
+  };
+
+  for await (const chunk of stream) {
+    throwIfAborted(abortSignal);
+
+    const um = chunk.usageMetadata;
+    if (um) {
+      callUsage.promptTokens = um.promptTokenCount ?? callUsage.promptTokens;
+      callUsage.thoughtsTokens =
+        um.thoughtsTokenCount ?? callUsage.thoughtsTokens;
+      callUsage.outputTokens =
+        um.candidatesTokenCount ?? callUsage.outputTokens;
+      callUsage.cachedTokens =
+        um.cachedContentTokenCount ?? callUsage.cachedTokens;
+      callUsage.totalTokens =
+        um.totalTokenCount ??
+        callUsage.promptTokens +
+          callUsage.thoughtsTokens +
+          callUsage.outputTokens;
+      onEvent?.({
+        type: "usage",
+        usage: addUsage(baseUsage, callUsage),
+      });
+    }
+
+    const parts = chunk.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts) && parts.length > 0) {
+      for (const part of parts) {
+        if (!part.text) continue;
+        if (part.thought) {
+          if (!thoughtStarted) {
+            thoughtStarted = true;
+            onEvent?.({
+              type: "log",
+              stage: phase === "repair" ? "ai_repair" : "ai_think",
+              status: "running",
+              title:
+                phase === "repair"
+                  ? "Reasoning through structural repair..."
+                  : "Planning proportions, joints & board coordinates...",
+              detail: `${model} thinking (${thinkingLevel.toLowerCase()})`,
+            });
+          }
+          onEvent?.({ type: "thought", text: part.text });
+        } else {
+          if (!streamStarted) {
+            streamStarted = true;
+            onEvent?.({
+              type: "log",
+              stage: phase === "repair" ? "ai_repair" : "ai_stream",
+              status: "running",
+              title:
+                phase === "repair"
+                  ? "Streaming repaired Parametric Assembly JSON..."
+                  : "Streaming Parametric Assembly JSON...",
+            });
+          }
+          jsonBuffer += part.text;
+        }
+      }
+    } else if (chunk.text) {
+      if (!streamStarted) {
+        streamStarted = true;
+        onEvent?.({
+          type: "log",
+          stage: phase === "repair" ? "ai_repair" : "ai_stream",
+          status: "running",
+          title:
+            phase === "repair"
+              ? "Streaming repaired Parametric Assembly JSON..."
+              : "Streaming Parametric Assembly JSON...",
+        });
+      }
+      jsonBuffer += chunk.text;
+    }
+
+    const now = Date.now();
+    if (jsonBuffer.length > 0 && now - lastScanAt >= 150) {
+      lastScanAt = now;
+      const metrics = scanStreamMetrics(jsonBuffer);
+      onEvent?.({ type: "metrics", metrics });
+
+      if (phase === "initial") {
+        if (
+          metrics.currentSection === "parts" &&
+          !seenSections.has("parts")
+        ) {
+          seenSections.add("parts");
+          onEvent?.({
+            type: "log",
+            stage: "ai_stream",
+            status: "running",
+            title: "Generating board dimensions & 3D coordinates...",
+          });
+        } else if (
+          metrics.currentSection === "connections" &&
+          !seenSections.has("connections")
+        ) {
+          seenSections.add("connections");
+          onEvent?.({
+            type: "log",
+            stage: "ai_stream",
+            status: "running",
+            title: `Generating joinery & fasteners (${metrics.detectedParts} boards placed)...`,
+          });
+        } else if (
+          metrics.currentSection === "assemblySteps" &&
+          !seenSections.has("assemblySteps")
+        ) {
+          seenSections.add("assemblySteps");
+          onEvent?.({
+            type: "log",
+            stage: "ai_stream",
+            status: "running",
+            title: `Writing workshop assembly sequence (${metrics.detectedConnections} joints)...`,
+          });
+        }
+      }
+    }
+  }
+
+  throwIfAborted(abortSignal);
+
+  if (jsonBuffer.length > 0) {
+    const finalMetrics = scanStreamMetrics(jsonBuffer);
+    onEvent?.({ type: "metrics", metrics: finalMetrics });
+  }
+
+  callUsage.estimatedCostUsd = estimateHydrogenCostUsd(callUsage);
+  return { text: jsonBuffer, callUsage };
+}
+
 export async function generateOrRefineWithGemini(
   params: GeminiGenerateParams
 ): Promise<GeminiGenerateResult> {
   const ai = new GoogleGenAI({ apiKey: params.apiKey });
   const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const { onEvent, abortSignal } = params;
 
   const anchorText = buildScaleAnchorText(params.scaleAnchor);
   const hasImage = Boolean(params.imageBase64 && params.imageMimeType);
+
+  onEvent?.({
+    type: "log",
+    stage: "prepare",
+    status: "done",
+    title:
+      params.mode === "refine"
+        ? `Prepared refinement context (${model})`
+        : `Prepared parametric generation request (${model})`,
+    detail: [
+      hasImage ? "Multimodal reference image attached" : "Text prompt",
+      anchorText ? "Scale anchors locked" : "Ergonomic auto-scaling",
+    ].join(" · "),
+  });
 
   let userPrompt = "";
   if (params.mode === "refine" && params.currentBlueprint) {
@@ -300,31 +696,66 @@ Output the complete Parametric Assembly JSON strictly matching the schema.`;
   }
   contents.push({ text: userPrompt });
 
-  const response = await ai.models.generateContent({
+  let totalUsage = emptyUsage();
+  const initialRes = await streamGeminiJson({
+    ai,
     model,
     contents,
-    config: {
-      systemInstruction: SYSTEM_INSTRUCTION,
-      responseMimeType: "application/json",
-      responseJsonSchema: FURNITURE_RESPONSE_JSON_SCHEMA,
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MEDIUM,
-      },
-    },
+    thinkingLevel: ThinkingLevel.MEDIUM,
+    phase: "initial",
+    baseUsage: totalUsage,
+    onEvent,
+    abortSignal,
   });
+  totalUsage = addUsage(totalUsage, initialRes.callUsage);
 
-  const text = response.text;
-  if (!text) {
+  if (!initialRes.text.trim()) {
     throw new Error("Gemini returned an empty response.");
   }
 
-  let blueprint = parseBlueprintFromText(text);
+  onEvent?.({
+    type: "log",
+    stage: "schema_parse",
+    status: "running",
+    title: "Validating Parametric Assembly JSON schema...",
+  });
+
+  let blueprint = parseBlueprintFromText(initialRes.text);
+
+  onEvent?.({
+    type: "log",
+    stage: "schema_parse",
+    status: "done",
+    title: `Parsed ${blueprint.parts.length} parts, ${blueprint.materials.length} stock materials & ${blueprint.connections.length} joints`,
+  });
+
+  onEvent?.({
+    type: "log",
+    stage: "validate",
+    status: "running",
+    title: "Running deterministic AABB collision, grounding & span checks...",
+  });
+
   let validation = validateBlueprint(blueprint);
   const initialErrorCount = validation.summary.errors;
   let repaired = false;
 
   // 1-Shot Deterministic Self-Healing Loop when critical geometry errors exist
   if (validation.summary.errors > 0) {
+    const issueSummary = validation.issues
+      .filter((i) => i.severity === "error")
+      .slice(0, 3)
+      .map((i) => i.title)
+      .join("; ");
+
+    onEvent?.({
+      type: "log",
+      stage: "validate",
+      status: "warning",
+      title: `Detected ${validation.summary.errors} structural error(s) — launching auto-repair pass`,
+      detail: issueSummary,
+    });
+
     const report = formatValidationReportForAI(validation, blueprint);
     const repairPrompt = `STRUCTURAL VALIDATION FAILED. Fix all geometry errors below while keeping the intended furniture design intact.
 
@@ -341,21 +772,20 @@ Instructions:
 Return the corrected complete Blueprint JSON.`;
 
     try {
-      const repairResponse = await ai.models.generateContent({
+      const repairRes = await streamGeminiJson({
+        ai,
         model,
         contents: [{ text: repairPrompt }],
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: "application/json",
-          responseJsonSchema: FURNITURE_RESPONSE_JSON_SCHEMA,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.HIGH,
-          },
-        },
+        thinkingLevel: ThinkingLevel.HIGH,
+        phase: "repair",
+        baseUsage: totalUsage,
+        onEvent,
+        abortSignal,
       });
+      totalUsage = addUsage(totalUsage, repairRes.callUsage);
 
-      if (repairResponse.text) {
-        const candidate = parseBlueprintFromText(repairResponse.text);
+      if (repairRes.text.trim()) {
+        const candidate = parseBlueprintFromText(repairRes.text);
         const candidateValidation = validateBlueprint(candidate);
         if (
           candidateValidation.summary.errors <= validation.summary.errors
@@ -363,17 +793,59 @@ Return the corrected complete Blueprint JSON.`;
           blueprint = candidate;
           validation = candidateValidation;
           repaired = true;
+          onEvent?.({
+            type: "log",
+            stage: "ai_repair",
+            status:
+              candidateValidation.summary.errors === 0 ? "done" : "warning",
+            title:
+              candidateValidation.summary.errors === 0
+                ? `Auto-repair resolved all ${initialErrorCount} geometry issue(s)`
+                : `Auto-repair reduced errors (${initialErrorCount} → ${candidateValidation.summary.errors})`,
+          });
         }
       }
-    } catch {
-      // Keep original blueprint + validation errors if repair response fails to parse
+    } catch (repairErr) {
+      if (classifyGeminiError(repairErr).code === "cancelled") {
+        throw repairErr;
+      }
+      onEvent?.({
+        type: "log",
+        stage: "ai_repair",
+        status: "warning",
+        title: "Auto-repair pass did not improve geometry; keeping initial blueprint",
+      });
     }
+  } else {
+    onEvent?.({
+      type: "log",
+      stage: "validate",
+      status: "done",
+      title: `Structural checks passed (${validation.summary.groundedPartCount}/${validation.summary.totalPartCount} grounded, ${validation.summary.warnings} warnings)`,
+    });
   }
+
+  onEvent?.({
+    type: "usage",
+    usage: totalUsage,
+  });
+
+  onEvent?.({
+    type: "log",
+    stage: "finalize",
+    status: "done",
+    title: `Ready: ${blueprint.metadata.name} (${blueprint.metadata.overallWidthMm}×${blueprint.metadata.overallDepthMm}×${blueprint.metadata.overallHeightMm} mm)`,
+    detail:
+      totalUsage.totalTokens > 0
+        ? `Used ${totalUsage.totalTokens.toLocaleString("en-US")} tokens across ${totalUsage.apiCalls} call(s)`
+        : undefined,
+  });
 
   return {
     blueprint,
     validation,
     repaired,
     initialErrorCount,
+    usage: totalUsage,
   };
 }
