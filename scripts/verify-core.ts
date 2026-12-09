@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { ThinkingLevel } from "@google/genai";
 import { NextRequest } from "next/server";
 import { GET, POST } from "../src/app/api/generate/route";
+import { GET as profileGET } from "../src/app/api/profile/route";
+import { GET as projectsGET } from "../src/app/api/projects/route";
 import { computeBOM } from "../src/lib/bom";
 import { optimizeCutList } from "../src/lib/cutListOptimizer";
 import {
@@ -17,7 +19,12 @@ import {
 } from "../src/lib/gemini";
 import { generateOrRefineLocalParametric } from "../src/lib/parametricFallback";
 import { PRESET_LIST } from "../src/lib/presets";
+import {
+  parseGuestQuotaCookie,
+  serializeGuestQuotaCookie,
+} from "../src/lib/supabase/quota";
 import { validateBlueprint } from "../src/lib/validator";
+import { buildWorkshopToolsPrompt } from "../src/types/account";
 import {
   SERVICE_UNAVAILABLE_USER_MESSAGE,
   type GenerateStreamEvent,
@@ -918,6 +925,76 @@ async function verifyUniversalAndSteelTests() {
   assert.equal(validateBlueprint(threeStoryGen).summary.errors, 0);
 
   console.log("[PASS] Multi-domain local parametric generation checks passed across all domains.");
+
+  // Phase 1: Workshop tools prompt builder
+  const workshopPrompt = buildWorkshopToolsPrompt({
+    ownedTools: ["circular_saw", "pocket_hole_jig"],
+    stockStandard: "imperial",
+    preferredUnits: "in",
+  });
+  assert.ok(workshopPrompt.includes("2438"), "Imperial stock standard must mention 2438mm sheet length");
+  assert.ok(workshopPrompt.includes("pocket_screw"), "Owned pocket-hole jig must enable pocket_screw");
+  assert.ok(workshopPrompt.includes('metadata.units="in"'), "Preferred units must set metadata.units=\"in\"");
+  assert.ok(
+    workshopPrompt.includes("Avoid custom welded steel tubing"),
+    "Excluding welder must avoid welded steel tubing"
+  );
+  assert.ok(!workshopPrompt.includes("dado"), "Excluding router_dado must not list dado as allowed");
+  console.log("[PASS] buildWorkshopToolsPrompt constrains stock standard, units, and tool joinery cleanly.");
+
+  // Phase 1: Guest quota cookie serialization & stale-day reset
+  const serialized = serializeGuestQuotaCookie(2);
+  const parsedToday = parseGuestQuotaCookie(serialized);
+  assert.equal(parsedToday.count, 2, "Guest quota cookie round-trip must preserve count");
+  const parsedStale = parseGuestQuotaCookie("2020-01-01:9");
+  assert.equal(parsedStale.count, 0, "Stale guest quota cookie must reset to 0");
+  console.log("[PASS] Guest quota cookie round-trip & stale-day reset verified.");
+
+  // Phase 1: /api/profile, /api/projects, and /api/generate workshop units propagation
+  const profileRes = await profileGET(new NextRequest("http://localhost:3000/api/profile"));
+  assert.equal(profileRes.status, 200, "GET /api/profile must return 200");
+  const profileJson = (await profileRes.json()) as {
+    supabaseConfigured: boolean;
+    authenticated: boolean;
+    profile: { preferredUnits: string; ownedTools: string[] };
+    quota: { limitToday: number; remainingToday: number };
+  };
+  assert.equal(typeof profileJson.supabaseConfigured, "boolean");
+  assert.equal(profileJson.authenticated, false);
+  assert.equal(profileJson.profile.preferredUnits, "mm");
+  assert.ok(profileJson.quota.limitToday >= 1);
+
+  const projectsRes = await projectsGET();
+  assert.equal(
+    projectsRes.status,
+    profileJson.supabaseConfigured ? 401 : 503,
+    "GET /api/projects must return 401 when Supabase is configured (unauthenticated) or 503 when unconfigured"
+  );
+
+  const imperialGenReq = new NextRequest("http://localhost:3000/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt: "Create a compact bedside table",
+      mode: "generate",
+      workshopTools: ["circular_saw", "pocket_hole_jig"],
+      stockStandard: "imperial",
+      preferredUnits: "in",
+    }),
+  });
+  const imperialGenRes = await POST(imperialGenReq);
+  assert.equal(imperialGenRes.status, 200);
+  const imperialGenJson = (await imperialGenRes.json()) as {
+    blueprint: FurnitureBlueprint;
+    validation: { summary: { errors: number } };
+  };
+  assert.equal(
+    imperialGenJson.blueprint.metadata.units,
+    "in",
+    "POST /api/generate must propagate preferredUnits='in'"
+  );
+  assert.equal(imperialGenJson.validation.summary.errors, 0);
+  console.log("[PASS] Phase 1 API routes (/api/profile, /api/projects, workshop units) verified cleanly.");
 }
 
 verifyApiRoute()

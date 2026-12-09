@@ -12,6 +12,11 @@ import {
   validateBlueprint,
 } from "@/lib/validator";
 import {
+  buildWorkshopToolsPrompt,
+  type StockStandard,
+  type WorkshopToolId,
+} from "@/types/account";
+import {
   estimateHydrogenCostUsd,
   SERVICE_UNAVAILABLE_USER_MESSAGE,
   type BuildErrorInfo,
@@ -19,6 +24,7 @@ import {
   type GenerateStreamEvent,
   type TokenUsage,
 } from "@/types/buildProgress";
+import type { Unit } from "@/types/furniture";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 export const FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
@@ -376,6 +382,9 @@ export interface GeminiGenerateParams {
   imageMimeType?: string;
   scaleAnchor?: ScaleAnchor;
   categoryHint?: BuildCategory;
+  workshopTools?: WorkshopToolId[];
+  stockStandard?: StockStandard;
+  preferredUnits?: Unit;
   apiKey: string;
   onEvent?: (event: GenerateStreamEvent) => void;
   abortSignal?: AbortSignal;
@@ -1128,6 +1137,11 @@ export async function generateOrRefineWithGemini(
     "initial"
   );
   const anchorText = buildScaleAnchorText(params.scaleAnchor);
+  const workshopText = buildWorkshopToolsPrompt({
+    ownedTools: params.workshopTools,
+    stockStandard: params.stockStandard,
+    preferredUnits: params.preferredUnits,
+  });
   const hasImage = Boolean(params.imageBase64 && params.imageMimeType);
 
   onEvent?.({
@@ -1142,7 +1156,12 @@ export async function generateOrRefineWithGemini(
       hasImage ? "Multimodal reference image attached" : "Text prompt",
       anchorText ? "Scale anchors locked" : "Ergonomic auto-scaling",
       `thinking=${initialThinkingLevel.toLowerCase()}`,
-    ].join(" · "),
+      params.workshopTools?.length
+        ? `${params.workshopTools.length} workshop tools`
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join(" · "),
   });
 
   const domainLine = params.categoryHint
@@ -1155,12 +1174,12 @@ export async function generateOrRefineWithGemini(
 Current Blueprint JSON:
 ${JSON.stringify(params.currentBlueprint)}
 
-User Refinement Request: "${params.prompt || "Improve structural strength and proportions"}"${anchorText}${domainLine}
+User Refinement Request: "${params.prompt || "Improve structural strength and proportions"}"${anchorText}${domainLine}${workshopText}
 ${hasImage ? "\nUse the attached reference image for visual alignment alongside the refinement instructions." : ""}
 Preserve existing material IDs/styles unless asked to change them. Recalculate ALL affected part lengths, positions, shapes, anchorPoints, fastenerDetail, and overallWidthMm/DepthMm/HeightMm so every joint fits flush with ZERO overlaps > tolerance and ZERO floating parts.`;
   } else {
     userPrompt = `GENERATE NEW PARAMETRIC 3D BLUEPRINT.
-User Request: "${params.prompt || "Design a functional buildable structure matching the attached reference image"}"${anchorText}${domainLine}
+User Request: "${params.prompt || "Design a functional buildable structure matching the attached reference image"}"${anchorText}${domainLine}${workshopText}
 ${
   hasImage && !anchorText
     ? "\nAn image is attached with NO explicit scale anchors: infer realistic domain-appropriate dimensions and explain them in metadata.inferredScaleNote."

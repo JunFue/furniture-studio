@@ -7,21 +7,27 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  Cloud,
   Compass,
   Download,
   FileSpreadsheet,
   FileText,
   FolderOpen,
   ListChecks,
+  LogIn,
   Package,
   Save,
   Scissors,
   Settings,
 } from "lucide-react";
 import AssemblyGuide from "@/components/AssemblyGuide";
+import AuthModal from "@/components/AuthModal";
 import BomView from "@/components/BomView";
 import BuildProgressLog from "@/components/BuildProgressLog";
 import CutListVisualizer from "@/components/CutListVisualizer";
+import OnboardingModal, {
+  type OnboardingStartAction,
+} from "@/components/OnboardingModal";
 import ProjectLibraryModal from "@/components/ProjectLibraryModal";
 import PromptSidebar from "@/components/PromptSidebar";
 import ReferencePiP from "@/components/ReferencePiP";
@@ -39,16 +45,27 @@ import { generateOrRefineLocalParametric } from "@/lib/parametricFallback";
 import { getPresetBlueprint, PRESET_LIST } from "@/lib/presets";
 import {
   emptyDailyUsage,
+  getLocalProjectRepository,
   getProjectRepository,
   loadDailyTokenUsage,
+  loadLocalUserProfile,
   loadStudioSettings,
   markDailyQuotaExhausted,
+  migrateLocalProjectsToCloud,
   recordDailyTokenUsage,
   resetDailyTokenUsage,
+  saveLocalUserProfile,
   saveStudioSettings,
   type StudioUserSettings,
 } from "@/lib/storage";
+import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import { validateBlueprint } from "@/lib/validator";
+import {
+  DEFAULT_USER_PROFILE,
+  type AuthUserSummary,
+  type QuotaStatus,
+  type UserProfile,
+} from "@/types/account";
 import {
   SERVICE_UNAVAILABLE_USER_MESSAGE,
   type BuildErrorInfo,
@@ -70,6 +87,7 @@ import {
   type PromptHistoryItem,
   type ReferenceImageData,
   type SavedProject,
+  type SavedProjectVersionSummary,
   type ScaleAnchor,
   type Unit,
 } from "@/types/furniture";
@@ -124,12 +142,23 @@ export default function FurnitureStudio() {
   const [validationOpen, setValidationOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [onboardingIsFirstRun, setOnboardingIsFirstRun] = useState(false);
   const [studioSettings, setStudioSettings] = useState<StudioUserSettings>({
     customGeminiApiKey: "",
     preferLocalEngine: false,
   });
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
+  const [supabaseConfigured, setSupabaseConfigured] = useState(false);
   const [geminiModel, setGeminiModel] = useState("gemini-4-hydrogen");
+
+  // Phase 1 Auth, Profile, Cloud Sync & Quota state
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile>(DEFAULT_USER_PROFILE);
+  const [quotaStatus, setQuotaStatus] = useState<QuotaStatus | null>(null);
+  const [localGuestProjectCount, setLocalGuestProjectCount] = useState(0);
+  const [isMigrating, setIsMigrating] = useState(false);
 
   // Streaming build progress log, token usage, quota state & cancellation
   const [buildLogs, setBuildLogs] = useState<BuildLogEntry[]>([]);
@@ -161,6 +190,8 @@ export default function FurnitureStudio() {
     mode: "generate" | "refine";
   } | null>(null);
 
+  const isCloudMode = Boolean(supabaseConfigured && authUser);
+
   const showToast = useCallback(
     (message: string, tone: "info" | "success" | "warning" | "error" = "info") => {
       setToast({ message, tone });
@@ -178,16 +209,78 @@ export default function FurnitureStudio() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Load saved projects, studio settings, daily token usage, and server Gemini status
+  const applyProfileToStudio = useCallback((prof: UserProfile) => {
+    setUserProfile(prof);
+    setOptimizerSettings((prev) => ({
+      ...prev,
+      kerfMm: prof.defaultKerfMm,
+    }));
+    setBlueprint((prev) =>
+      prev.metadata.units === prof.preferredUnits
+        ? prev
+        : {
+            ...prev,
+            metadata: { ...prev.metadata, units: prof.preferredUnits },
+          }
+    );
+  }, []);
+
+  const refreshAccountAndProjects = useCallback(async () => {
+    const localRepo = getLocalProjectRepository();
+    const localProjects = await localRepo.listProjects().catch(() => []);
+    setLocalGuestProjectCount(localProjects.length);
+
+    try {
+      const profileRes = await fetch("/api/profile");
+      if (profileRes.ok) {
+        const data = (await profileRes.json()) as {
+          supabaseConfigured?: boolean;
+          authenticated?: boolean;
+          user?: AuthUserSummary | null;
+          profile?: UserProfile;
+          quota?: QuotaStatus;
+        };
+        const supaReady = Boolean(data.supabaseConfigured);
+        setSupabaseConfigured(supaReady);
+        if (data.quota) setQuotaStatus(data.quota);
+
+        if (supaReady && data.authenticated && data.user) {
+          setAuthUser(data.user);
+          if (data.profile) {
+            applyProfileToStudio(data.profile);
+            if (!data.profile.onboardingCompleted) {
+              setOnboardingIsFirstRun(true);
+              setOnboardingOpen(true);
+            }
+          }
+          const cloudProjects = await getProjectRepository(true)
+            .listProjects()
+            .catch(() => []);
+          setSavedProjects(cloudProjects);
+          return;
+        }
+      }
+    } catch {
+      // Fall back cleanly to local guest profile & projects
+    }
+
+    setAuthUser(null);
+    setSavedProjects(localProjects);
+    const localProfile = loadLocalUserProfile();
+    applyProfileToStudio(localProfile);
+    if (!localProfile.onboardingCompleted) {
+      setOnboardingIsFirstRun(true);
+      setOnboardingOpen(true);
+    }
+  }, [applyProfileToStudio]);
+
+  // Initial hydration: settings, daily usage, auth/profile, projects, and server capabilities
   useEffect(() => {
     Promise.resolve().then(() => {
       setStudioSettings(loadStudioSettings());
       setDailyUsage(loadDailyTokenUsage());
+      void refreshAccountAndProjects();
     });
-    getProjectRepository()
-      .listProjects()
-      .then(setSavedProjects)
-      .catch(() => {});
 
     fetch("/api/generate")
       .then((r) => r.json())
@@ -195,12 +288,33 @@ export default function FurnitureStudio() {
         if (typeof data.geminiConfigured === "boolean") {
           setServerGeminiConfigured(data.geminiConfigured);
         }
+        if (typeof data.supabaseConfigured === "boolean") {
+          setSupabaseConfigured(data.supabaseConfigured);
+        }
         if (typeof data.model === "string") {
           setGeminiModel(data.model);
         }
       })
       .catch(() => {});
-  }, []);
+
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        void refreshAccountAndProjects();
+      } else {
+        setAuthUser(null);
+        void refreshAccountAndProjects();
+      }
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, [refreshAccountAndProjects]);
 
   // Deterministic structural validation, cut-list optimization, and BOM
   const validation = useMemo(() => validateBlueprint(blueprint), [blueprint]);
@@ -218,7 +332,14 @@ export default function FurnitureStudio() {
     (serverGeminiConfigured || studioSettings.customGeminiApiKey.trim().length > 0);
 
   const handleSelectPreset = (key: PresetKey) => {
-    const next = getPresetBlueprint(key);
+    const rawPreset = getPresetBlueprint(key);
+    const next: FurnitureBlueprint = {
+      ...rawPreset,
+      metadata: {
+        ...rawPreset.metadata,
+        units: blueprint.metadata.units,
+      },
+    };
     const entry = PRESET_LIST.find((p) => p.key === key);
     setBlueprint(next);
     setActivePresetKey(key);
@@ -386,6 +507,15 @@ export default function FurnitureStudio() {
         setLastBuildUsage(null);
       }
 
+      if (result.engine === "gemini") {
+        fetch("/api/profile")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.quota) setQuotaStatus(data.quota as QuotaStatus);
+          })
+          .catch(() => {});
+      }
+
       setHistory((prev) => [
         {
           id: `hist-${Date.now()}`,
@@ -497,6 +627,7 @@ export default function FurnitureStudio() {
         scaleAnchor: cleanAnchor,
         categoryHint,
       });
+      next.metadata.units = blueprint.metadata.units;
 
       setBuildMetrics({
         charsReceived: JSON.stringify(next).length,
@@ -571,6 +702,10 @@ export default function FurnitureStudio() {
             imageDataUrl: referenceImage?.dataUrl,
             scaleAnchor: cleanAnchor,
             categoryHint: selectedDomain === "all" ? undefined : selectedDomain,
+            workshopTools: userProfile.ownedTools,
+            stockStandard: userProfile.stockStandard,
+            preferredUnits: blueprint.metadata.units,
+            projectId: activeProjectId ?? undefined,
             forceLocal: false,
             stream: true,
           }),
@@ -758,24 +893,39 @@ export default function FurnitureStudio() {
   };
 
   const handleQuickSave = async (customName?: string) => {
-    const repo = getProjectRepository();
-    const now = new Date().toISOString();
-    const id = activeProjectId || `proj-${Date.now()}`;
-    const name = customName || blueprint.metadata.name;
-    const saved = await repo.saveProject({
-      id,
-      name,
-      createdAt: now,
-      updatedAt: now,
-      blueprint,
-      referenceImageDataUrl: referenceImage?.dataUrl,
-      scaleAnchor,
-      history,
-    });
-    setActiveProjectId(saved.id);
-    const list = await repo.listProjects();
-    setSavedProjects(list);
-    showToast(`Saved "${saved.name}" to browser library.`, "success");
+    try {
+      const repo = getProjectRepository(isCloudMode);
+      const now = new Date().toISOString();
+      const id = activeProjectId || `proj-${Date.now()}`;
+      const name = customName || blueprint.metadata.name;
+      const saved = await repo.saveProject({
+        id,
+        name,
+        createdAt: now,
+        updatedAt: now,
+        blueprint,
+        referenceImageDataUrl: referenceImage?.dataUrl,
+        scaleAnchor,
+        history,
+      });
+      setActiveProjectId(saved.id);
+      const list = await repo.listProjects();
+      setSavedProjects(list);
+      if (!isCloudMode) {
+        setLocalGuestProjectCount(list.length);
+      }
+      showToast(
+        isCloudMode
+          ? `Saved "${saved.name}" (v${saved.versionCount ?? 1}) to Supabase Cloud.`
+          : `Saved "${saved.name}" (v${saved.versionCount ?? 1}) to browser library.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to save project.",
+        "error"
+      );
+    }
   };
 
   const handleLoadProject = (proj: SavedProject) => {
@@ -803,12 +953,157 @@ export default function FurnitureStudio() {
     showToast(`Loaded "${proj.name}".`, "info");
   };
 
+  const handleLoadProjectVersions = async (
+    projectId: string
+  ): Promise<SavedProjectVersionSummary[]> => {
+    const repo = getProjectRepository(isCloudMode);
+    const full = await repo.getProject(projectId);
+    return full?.versions ?? [];
+  };
+
+  const handleRestoreVersion = (
+    proj: SavedProject,
+    version: SavedProjectVersionSummary
+  ) => {
+    setBlueprint(structuredClone(version.blueprint));
+    setActiveProjectId(proj.id);
+    setActivePresetKey(null);
+    setSelectedPartId(null);
+    setActiveStep(null);
+    setExplodeFactor(0);
+    showToast(
+      `Restored "${proj.name}" to v${version.versionNumber}.`,
+      "success"
+    );
+  };
+
   const handleDeleteProject = async (id: string) => {
-    const repo = getProjectRepository();
-    await repo.deleteProject(id);
-    const list = await repo.listProjects();
-    setSavedProjects(list);
-    if (activeProjectId === id) setActiveProjectId(null);
+    try {
+      const repo = getProjectRepository(isCloudMode);
+      await repo.deleteProject(id);
+      const list = await repo.listProjects();
+      setSavedProjects(list);
+      if (!isCloudMode) {
+        setLocalGuestProjectCount(list.length);
+      }
+      if (activeProjectId === id) setActiveProjectId(null);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to delete project.",
+        "error"
+      );
+    }
+  };
+
+  const handleMigrateLocalProjects = async () => {
+    if (!isCloudMode) return;
+    setIsMigrating(true);
+    try {
+      const localRepo = getLocalProjectRepository();
+      const localProjects = await localRepo.listProjects();
+      if (localProjects.length === 0) return;
+
+      const { migratedCount, skippedCount } = await migrateLocalProjectsToCloud(
+        localProjects
+      );
+      localRepo.clearAll();
+      setLocalGuestProjectCount(0);
+      const cloudProjects = await getProjectRepository(true).listProjects();
+      setSavedProjects(cloudProjects);
+      showToast(
+        `Migrated ${migratedCount} project(s) to Supabase Cloud${
+          skippedCount > 0 ? ` (${skippedCount} already synced)` : ""
+        }.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Cloud migration failed.",
+        "error"
+      );
+    } finally {
+      setIsMigrating(false);
+    }
+  };
+
+  const persistProfile = async (nextProfile: UserProfile) => {
+    applyProfileToStudio(nextProfile);
+    saveLocalUserProfile(nextProfile);
+
+    if (isCloudMode) {
+      try {
+        await fetch("/api/profile", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            displayName: nextProfile.displayName,
+            preferredUnits: nextProfile.preferredUnits,
+            stockStandard: nextProfile.stockStandard,
+            defaultKerfMm: nextProfile.defaultKerfMm,
+            ownedTools: nextProfile.ownedTools,
+            onboardingCompleted: nextProfile.onboardingCompleted,
+          }),
+        });
+      } catch {
+        // Local profile is already saved
+      }
+    }
+  };
+
+  const handleCompleteOnboarding = async (
+    nextProfile: UserProfile,
+    action: OnboardingStartAction
+  ) => {
+    setOnboardingOpen(false);
+    setOnboardingIsFirstRun(false);
+    await persistProfile(nextProfile);
+
+    if (action.kind === "preset") {
+      const nextBp = getPresetBlueprint(action.presetKey);
+      nextBp.metadata.units = nextProfile.preferredUnits;
+      setBlueprint(nextBp);
+      setActivePresetKey(action.presetKey);
+      setActiveProjectId(null);
+      setMode("refine");
+      showToast(
+        `Workshop ready (${nextProfile.preferredUnits}, ${nextProfile.ownedTools.length} tools).`,
+        "success"
+      );
+    } else if (action.kind === "prompt") {
+      setMode("generate");
+      if (action.samplePrompt) setPrompt(action.samplePrompt);
+      showToast(
+        "Workshop preferences saved — enter or submit your prompt!",
+        "success"
+      );
+    } else if (action.kind === "photo") {
+      setMode("generate");
+      showToast(
+        "Workshop preferences saved — drop a furniture photo in the sidebar!",
+        "info"
+      );
+    } else {
+      showToast("Workshop preferences updated.", "success");
+    }
+  };
+
+  const handleDismissOnboarding = async () => {
+    setOnboardingOpen(false);
+    setOnboardingIsFirstRun(false);
+    if (!userProfile.onboardingCompleted) {
+      await persistProfile({ ...userProfile, onboardingCompleted: true });
+    }
+  };
+
+  const handleSignOut = async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    setAuthUser(null);
+    setActiveProjectId(null);
+    await refreshAccountAndProjects();
+    showToast("Signed out — switched to local browser library.", "info");
   };
 
   const handleExportPdf = () => {
@@ -910,7 +1205,11 @@ export default function FurnitureStudio() {
             id="quick-save-btn"
             type="button"
             onClick={() => handleQuickSave()}
-            title="Save project to browser LocalStorage"
+            title={
+              isCloudMode
+                ? "Save project snapshot to Supabase Cloud"
+                : "Save project snapshot to browser library"
+            }
             className="inline-flex items-center gap-1 rounded-lg border border-[#E4DFD5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#44403C] hover:bg-[#FAF8F4]"
           >
             <Save className="h-3.5 w-3.5 text-[#B45309]" />
@@ -970,10 +1269,40 @@ export default function FurnitureStudio() {
             id="open-settings-btn"
             type="button"
             onClick={() => setSettingsOpen(true)}
-            title="AI & Engine Settings"
+            title="AI, Cloud & Workshop Settings"
             className="rounded-lg border border-[#E4DFD5] bg-white p-1.5 text-[#57534E] hover:bg-[#FAF8F4]"
           >
             <Settings className="h-4 w-4" />
+          </button>
+
+          <button
+            id="auth-account-btn"
+            type="button"
+            onClick={() => setAuthModalOpen(true)}
+            title={
+              authUser
+                ? `Signed in as ${authUser.email}`
+                : "Sign in for Supabase Cloud Sync & Higher Quotas"
+            }
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+              authUser
+                ? "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                : "border-[#E4DFD5] bg-white text-[#1C1917] hover:bg-[#FAF8F4]"
+            }`}
+          >
+            {authUser ? (
+              <>
+                <Cloud className="h-3.5 w-3.5 text-emerald-700" />
+                <span className="hidden xl:inline max-w-[110px] truncate">
+                  {authUser.displayName || authUser.email.split("@")[0]}
+                </span>
+              </>
+            ) : (
+              <>
+                <LogIn className="h-3.5 w-3.5 text-[#B45309]" />
+                <span className="hidden sm:inline">Sign In</span>
+              </>
+            )}
           </button>
         </div>
       </header>
@@ -1272,8 +1601,15 @@ export default function FurnitureStudio() {
         onClose={() => setLibraryOpen(false)}
         projects={savedProjects}
         activeProjectId={activeProjectId}
+        isCloudMode={isCloudMode}
+        localGuestProjectCount={localGuestProjectCount}
+        isMigrating={isMigrating}
+        onMigrateLocalProjects={handleMigrateLocalProjects}
+        onOpenAuth={() => setAuthModalOpen(true)}
         onSaveCurrentAs={(name) => handleQuickSave(name)}
         onLoadProject={handleLoadProject}
+        onLoadProjectVersions={handleLoadProjectVersions}
+        onRestoreVersion={handleRestoreVersion}
         onDeleteProject={handleDeleteProject}
         onImportBlueprint={(imported) => {
           setBlueprint(imported);
@@ -1285,17 +1621,54 @@ export default function FurnitureStudio() {
       />
 
       <SettingsModal
+        key={`settings-${settingsOpen ? "open" : "closed"}`}
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={studioSettings}
         serverGeminiConfigured={serverGeminiConfigured}
+        supabaseConfigured={supabaseConfigured}
         geminiModel={geminiModel}
+        userProfile={userProfile}
+        quota={quotaStatus}
         onSave={(next) => {
           setStudioSettings(next);
           saveStudioSettings(next);
           setLastBuildError(null);
           showToast("Studio AI settings updated.", "success");
         }}
+        onOpenOnboarding={() => {
+          setOnboardingIsFirstRun(false);
+          setOnboardingOpen(true);
+        }}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        supabaseConfigured={supabaseConfigured}
+        authUser={authUser}
+        quota={quotaStatus}
+        localGuestProjectCount={localGuestProjectCount}
+        onAuthSuccess={() => {
+          refreshAccountAndProjects();
+          showToast("Signed in to JoineryLab Cloud.", "success");
+        }}
+        onSignOut={handleSignOut}
+        onOpenOnboarding={() => {
+          setOnboardingIsFirstRun(false);
+          setOnboardingOpen(true);
+        }}
+        onMigrateLocalProjects={handleMigrateLocalProjects}
+        isMigrating={isMigrating}
+      />
+
+      <OnboardingModal
+        key={`onboarding-${userProfile.preferredUnits}-${userProfile.stockStandard}-${onboardingOpen ? "open" : "closed"}`}
+        open={onboardingOpen}
+        initialProfile={userProfile}
+        isFirstRun={onboardingIsFirstRun}
+        onComplete={handleCompleteOnboarding}
+        onDismiss={handleDismissOnboarding}
       />
 
       {/* Toast Banner */}

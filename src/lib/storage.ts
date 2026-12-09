@@ -1,19 +1,32 @@
+import { validateBlueprint } from "@/lib/validator";
+import {
+  DEFAULT_USER_PROFILE,
+  type UserProfile,
+} from "@/types/account";
 import type {
   DailyTokenUsageRecord,
   TokenUsage,
 } from "@/types/buildProgress";
-import type { SavedProject } from "@/types/furniture";
+import type {
+  SavedProject,
+  SavedProjectVersionSummary,
+} from "@/types/furniture";
 
 export interface ProjectRepository {
+  readonly mode: "local" | "cloud";
   listProjects(): Promise<SavedProject[]>;
   getProject(id: string): Promise<SavedProject | null>;
-  saveProject(project: SavedProject): Promise<SavedProject>;
+  saveProject(
+    project: SavedProject,
+    versionMeta?: { label?: string; prompt?: string; engine?: string }
+  ): Promise<SavedProject>;
   deleteProject(id: string): Promise<void>;
 }
 
 const PROJECTS_KEY = "joinerylab:projects:v1";
 const SETTINGS_KEY = "joinerylab:settings:v1";
 const USAGE_KEY = "joinerylab:usage:v1";
+const PROFILE_KEY = "joinerylab:profile:v1";
 
 export interface StudioUserSettings {
   customGeminiApiKey: string;
@@ -21,13 +34,21 @@ export interface StudioUserSettings {
 }
 
 class LocalStorageProjectRepository implements ProjectRepository {
+  readonly mode = "local" as const;
+
   private readAll(): SavedProject[] {
     if (typeof window === "undefined") return [];
     try {
       const raw = window.localStorage.getItem(PROJECTS_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as SavedProject[]) : [];
+      return Array.isArray(parsed)
+        ? (parsed as SavedProject[]).map((p) => ({
+            ...p,
+            storageMode: "local",
+            versionCount: p.versionCount ?? p.versions?.length ?? 1,
+          }))
+        : [];
     } catch {
       return [];
     }
@@ -38,10 +59,11 @@ class LocalStorageProjectRepository implements ProjectRepository {
     try {
       window.localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
     } catch (err) {
-      // Fallback: strip bulky reference image dataUrl if localStorage quota is tight
+      // Fallback: strip bulky reference images and older snapshots if quota is tight
       const trimmed = projects.map((p) => ({
         ...p,
         referenceImageDataUrl: undefined,
+        versions: (p.versions ?? []).slice(0, 5),
       }));
       try {
         window.localStorage.setItem(PROJECTS_KEY, JSON.stringify(trimmed));
@@ -62,13 +84,49 @@ class LocalStorageProjectRepository implements ProjectRepository {
     return all.find((p) => p.id === id) ?? null;
   }
 
-  async saveProject(project: SavedProject): Promise<SavedProject> {
+  async saveProject(
+    project: SavedProject,
+    versionMeta?: { label?: string; prompt?: string; engine?: string }
+  ): Promise<SavedProject> {
     const all = this.readAll();
     const idx = all.findIndex((p) => p.id === project.id);
+    const existing = idx >= 0 ? all[idx] : undefined;
+    const now = new Date().toISOString();
+
+    const prevVersions = existing?.versions ?? project.versions ?? [];
+    const nextVersionNumber =
+      prevVersions.length > 0
+        ? Math.max(...prevVersions.map((v) => v.versionNumber)) + 1
+        : 1;
+
+    const val = validateBlueprint(project.blueprint);
+    const latestHist = project.history[0];
+
+    const newSnapshot: SavedProjectVersionSummary = {
+      id: `ver-${Date.now()}-${nextVersionNumber}`,
+      versionNumber: nextVersionNumber,
+      label:
+        versionMeta?.label ||
+        `v${nextVersionNumber} · ${project.blueprint.metadata.overallWidthMm}×${project.blueprint.metadata.overallDepthMm}×${project.blueprint.metadata.overallHeightMm}mm`,
+      prompt: versionMeta?.prompt ?? latestHist?.prompt,
+      engine: versionMeta?.engine ?? latestHist?.engine,
+      blueprint: structuredClone(project.blueprint),
+      validationErrors: val.summary.errors,
+      validationWarnings: val.summary.warnings,
+      createdAt: now,
+    };
+
+    const versions = [newSnapshot, ...prevVersions].slice(0, 20);
+
     const updated: SavedProject = {
       ...project,
-      updatedAt: new Date().toISOString(),
+      createdAt: existing?.createdAt ?? project.createdAt ?? now,
+      updatedAt: now,
+      storageMode: "local",
+      versionCount: nextVersionNumber,
+      versions,
     };
+
     if (idx >= 0) {
       all[idx] = updated;
     } else {
@@ -82,12 +140,110 @@ class LocalStorageProjectRepository implements ProjectRepository {
     const all = this.readAll().filter((p) => p.id !== id);
     this.writeAll(all);
   }
+
+  clearAll(): void {
+    if (typeof window === "undefined") return;
+    window.localStorage.removeItem(PROJECTS_KEY);
+  }
 }
 
-const repositoryInstance: ProjectRepository = new LocalStorageProjectRepository();
+class CloudProjectRepository implements ProjectRepository {
+  readonly mode = "cloud" as const;
 
-export function getProjectRepository(): ProjectRepository {
-  return repositoryInstance;
+  async listProjects(): Promise<SavedProject[]> {
+    const res = await fetch("/api/projects", { method: "GET" });
+    if (!res.ok) {
+      throw new Error("Could not fetch cloud projects.");
+    }
+    const data = (await res.json()) as { projects?: SavedProject[] };
+    return data.projects ?? [];
+  }
+
+  async getProject(id: string): Promise<SavedProject | null> {
+    const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "GET",
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new Error("Could not load cloud project versions.");
+    }
+    const data = (await res.json()) as { project: SavedProject };
+    return data.project;
+  }
+
+  async saveProject(
+    project: SavedProject,
+    versionMeta?: { label?: string; prompt?: string; engine?: string }
+  ): Promise<SavedProject> {
+    const res = await fetch("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: project.id,
+        localId: project.localId,
+        name: project.name,
+        blueprint: project.blueprint,
+        referenceImageDataUrl: project.referenceImageDataUrl,
+        referenceImagePath: project.referenceImagePath,
+        scaleAnchor: project.scaleAnchor,
+        history: project.history,
+        versionLabel: versionMeta?.label,
+        versionPrompt: versionMeta?.prompt,
+        versionEngine: versionMeta?.engine,
+      }),
+    });
+    const data = (await res.json()) as {
+      project?: SavedProject;
+      error?: string;
+    };
+    if (!res.ok || !data.project) {
+      throw new Error(data.error || "Failed to save project to cloud.");
+    }
+    return data.project;
+  }
+
+  async deleteProject(id: string): Promise<void> {
+    const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      throw new Error("Failed to delete cloud project.");
+    }
+  }
+}
+
+const localRepository = new LocalStorageProjectRepository();
+const cloudRepository = new CloudProjectRepository();
+
+export function getLocalProjectRepository(): LocalStorageProjectRepository {
+  return localRepository;
+}
+
+export function getProjectRepository(useCloud = false): ProjectRepository {
+  return useCloud ? cloudRepository : localRepository;
+}
+
+export async function migrateLocalProjectsToCloud(
+  projects: SavedProject[]
+): Promise<{ migratedCount: number; skippedCount: number }> {
+  if (projects.length === 0) return { migratedCount: 0, skippedCount: 0 };
+  const res = await fetch("/api/projects/migrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ projects }),
+  });
+  const data = (await res.json()) as {
+    migratedCount?: number;
+    skippedCount?: number;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || "Failed to migrate local projects to cloud.");
+  }
+  return {
+    migratedCount: data.migratedCount ?? 0,
+    skippedCount: data.skippedCount ?? 0,
+  };
 }
 
 export function loadStudioSettings(): StudioUserSettings {
@@ -113,6 +269,30 @@ export function loadStudioSettings(): StudioUserSettings {
 export function saveStudioSettings(settings: StudioUserSettings): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+export function loadLocalUserProfile(): UserProfile {
+  if (typeof window === "undefined") return { ...DEFAULT_USER_PROFILE };
+  try {
+    const raw = window.localStorage.getItem(PROFILE_KEY);
+    if (!raw) return { ...DEFAULT_USER_PROFILE };
+    const parsed = JSON.parse(raw) as Partial<UserProfile>;
+    return {
+      ...DEFAULT_USER_PROFILE,
+      ...parsed,
+      ownedTools:
+        Array.isArray(parsed.ownedTools) && parsed.ownedTools.length > 0
+          ? parsed.ownedTools
+          : DEFAULT_USER_PROFILE.ownedTools,
+    };
+  } catch {
+    return { ...DEFAULT_USER_PROFILE };
+  }
+}
+
+export function saveLocalUserProfile(profile: UserProfile): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
 }
 
 function todayDateKey(): string {
@@ -202,4 +382,3 @@ export function resetDailyTokenUsage(): DailyTokenUsageRecord {
   }
   return fresh;
 }
-

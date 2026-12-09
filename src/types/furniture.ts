@@ -205,15 +205,32 @@ export interface PromptHistoryItem {
   repaired?: boolean;
 }
 
+export interface SavedProjectVersionSummary {
+  id: string;
+  versionNumber: number;
+  label: string;
+  prompt?: string;
+  engine?: string;
+  blueprint: FurnitureBlueprint;
+  validationErrors: number;
+  validationWarnings: number;
+  createdAt: string;
+}
+
 export interface SavedProject {
   id: string;
+  localId?: string;
   name: string;
   createdAt: string;
   updatedAt: string;
   blueprint: FurnitureBlueprint;
   referenceImageDataUrl?: string;
+  referenceImagePath?: string;
   scaleAnchor?: ScaleAnchor;
   history: PromptHistoryItem[];
+  storageMode?: "local" | "cloud";
+  versionCount?: number;
+  versions?: SavedProjectVersionSummary[];
 }
 
 export type ValidationSeverity = "error" | "warning" | "info";

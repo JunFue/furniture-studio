@@ -7,9 +7,25 @@ import {
   generateOrRefineWithGemini,
 } from "@/lib/gemini";
 import { generateOrRefineLocalParametric } from "@/lib/parametricFallback";
+import { isSupabaseConfigured } from "@/lib/supabase/config";
+import {
+  getServerQuotaStatus,
+  GUEST_QUOTA_COOKIE,
+  recordCloudUsageEvent,
+  serializeGuestQuotaCookie,
+} from "@/lib/supabase/quota";
+import { getSupabaseServerClient } from "@/lib/supabase/server";
 import { validateBlueprint } from "@/lib/validator";
-import type { GenerateStreamEvent } from "@/types/buildProgress";
-import { BuildCategorySchema, FurnitureBlueprintSchema } from "@/types/furniture";
+import {
+  StockStandardSchema,
+  WorkshopToolIdSchema,
+} from "@/types/account";
+import type { BuildErrorInfo, GenerateStreamEvent } from "@/types/buildProgress";
+import {
+  BuildCategorySchema,
+  FurnitureBlueprintSchema,
+  UnitSchema,
+} from "@/types/furniture";
 
 const RequestSchema = z.object({
   prompt: z.string().default(""),
@@ -24,6 +40,10 @@ const RequestSchema = z.object({
     })
     .optional(),
   categoryHint: BuildCategorySchema.optional(),
+  workshopTools: z.array(WorkshopToolIdSchema).optional(),
+  stockStandard: StockStandardSchema.optional(),
+  preferredUnits: UnitSchema.optional(),
+  projectId: z.string().optional(),
   forceLocal: z.boolean().optional(),
   stream: z.boolean().optional(),
 });
@@ -41,6 +61,7 @@ export async function GET() {
   );
   return NextResponse.json({
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    supabaseConfigured: isSupabaseConfigured(),
     model: fallbackModels[0] || DEFAULT_GEMINI_MODEL,
     fallbackModels,
   });
@@ -67,6 +88,10 @@ export async function POST(req: NextRequest) {
       imageDataUrl,
       scaleAnchor,
       categoryHint,
+      workshopTools,
+      stockStandard,
+      preferredUnits,
+      projectId,
       forceLocal,
       stream,
     } = parsed.data;
@@ -80,12 +105,56 @@ export async function POST(req: NextRequest) {
 
     const { base64, mimeType } = parseDataUrl(imageDataUrl);
     const headerKey = req.headers.get("x-gemini-api-key")?.trim();
+    const usingByok = Boolean(headerKey);
     const apiKey = !forceLocal
       ? headerKey || process.env.GEMINI_API_KEY
       : undefined;
     const wantsStream =
       Boolean(stream) ||
       (req.headers.get("accept") || "").includes("application/x-ndjson");
+
+    // Check server-side account / guest quotas when using the hosted server GEMINI_API_KEY
+    const supabase = await getSupabaseServerClient();
+    const { user, profile, quota } = await getServerQuotaStatus({
+      supabase,
+      req,
+      byokActive: usingByok,
+    });
+
+    const effectiveTools = workshopTools ?? profile?.ownedTools;
+    const effectiveStockStandard = stockStandard ?? profile?.stockStandard;
+    const effectiveUnits = preferredUnits ?? profile?.preferredUnits;
+
+    if (apiKey && !usingByok && (quota.isGuestLimitReached || quota.isUserLimitReached)) {
+      const quotaErr: BuildErrorInfo = {
+        code: "quota_exhausted",
+        message: quota.isGuestLimitReached
+          ? `You've used all ${quota.limitToday} free guest AI builds for today. Sign in for ${
+              process.env.USER_DAILY_AI_LIMIT || 15
+            } daily builds + Cloud Saves, add your own Gemini API key in Settings, or use the Local Parametric Engine.`
+          : `Daily account AI build quota reached (${quota.usedToday}/${quota.limitToday} builds today). Switch to Local Parametric Engine or add your own Gemini API key in Settings.`,
+      };
+
+      if (wantsStream) {
+        const line = `${JSON.stringify({ type: "error", error: quotaErr } satisfies GenerateStreamEvent)}\n`;
+        return new Response(line, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+          },
+        });
+      }
+
+      return NextResponse.json(
+        { error: quotaErr.message, errorInfo: quotaErr, quota },
+        { status: 429 }
+      );
+    }
+
+    const shouldBumpGuestCookie =
+      Boolean(apiKey) && !usingByok && !user && isSupabaseConfigured();
+    const nextGuestCookieVal = serializeGuestQuotaCookie(quota.usedToday + 1);
 
     if (wantsStream) {
       const encoder = new TextEncoder();
@@ -126,10 +195,24 @@ export async function POST(req: NextRequest) {
                 imageMimeType: mimeType,
                 scaleAnchor,
                 categoryHint,
+                workshopTools: effectiveTools,
+                stockStandard: effectiveStockStandard,
+                preferredUnits: effectiveUnits,
                 apiKey,
                 onEvent: emit,
                 abortSignal: req.signal,
               });
+
+              if (supabase && user && result.usage) {
+                await recordCloudUsageEvent({
+                  supabase,
+                  userId: user.id,
+                  projectId,
+                  model: result.modelUsed || DEFAULT_GEMINI_MODEL,
+                  mode,
+                  usage: result.usage,
+                }).catch(() => {});
+              }
 
               emit({
                 type: "result",
@@ -169,6 +252,10 @@ export async function POST(req: NextRequest) {
                 scaleAnchor,
                 categoryHint,
               });
+
+              if (effectiveUnits) {
+                blueprint.metadata.units = effectiveUnits;
+              }
 
               if (req.signal.aborted) {
                 safeClose();
@@ -243,12 +330,19 @@ export async function POST(req: NextRequest) {
         },
       });
 
+      const resHeaders: Record<string, string> = {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+      };
+      if (shouldBumpGuestCookie) {
+        resHeaders[
+          "Set-Cookie"
+        ] = `${GUEST_QUOTA_COOKIE}=${nextGuestCookieVal}; Path=/; Max-Age=86400; SameSite=Lax; HttpOnly`;
+      }
+
       return new Response(readable, {
         status: 200,
-        headers: {
-          "Content-Type": "application/x-ndjson; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-        },
+        headers: resHeaders,
       });
     }
 
@@ -262,16 +356,39 @@ export async function POST(req: NextRequest) {
           imageMimeType: mimeType,
           scaleAnchor,
           categoryHint,
+          workshopTools: effectiveTools,
+          stockStandard: effectiveStockStandard,
+          preferredUnits: effectiveUnits,
           apiKey,
           abortSignal: req.signal,
         });
 
-        return NextResponse.json({
+        if (supabase && user && result.usage) {
+          await recordCloudUsageEvent({
+            supabase,
+            userId: user.id,
+            projectId,
+            model: result.modelUsed || DEFAULT_GEMINI_MODEL,
+            mode,
+            usage: result.usage,
+          }).catch(() => {});
+        }
+
+        const resp = NextResponse.json({
           ...result,
           engine: "gemini",
           model: result.modelUsed,
           usedFallback: result.usedFallback,
         });
+        if (shouldBumpGuestCookie) {
+          resp.cookies.set(GUEST_QUOTA_COOKIE, nextGuestCookieVal, {
+            path: "/",
+            maxAge: 86400,
+            sameSite: "lax",
+            httpOnly: true,
+          });
+        }
+        return resp;
       } catch (err) {
         const errorInfo = classifyGeminiError(err);
         const status =
@@ -305,6 +422,9 @@ export async function POST(req: NextRequest) {
       scaleAnchor,
       categoryHint,
     });
+    if (effectiveUnits) {
+      blueprint.metadata.units = effectiveUnits;
+    }
     const validation = validateBlueprint(blueprint);
 
     return NextResponse.json({
