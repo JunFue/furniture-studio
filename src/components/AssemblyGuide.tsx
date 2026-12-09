@@ -34,10 +34,10 @@ export default function AssemblyGuide({
           </div>
           <div>
             <h3 className="text-sm font-semibold text-[#1C1917]">
-              Step-by-Step Workshop Assembly Manual
+              Step-by-Step Build &amp; Assembly Manual
             </h3>
             <p className="text-xs text-[#78716C]">
-              Preview any assembly stage directly inside the 3D Studio
+              Preview any structural stage and inspect joints directly inside the 3D Studio
             </p>
           </div>
         </div>
@@ -131,6 +131,11 @@ export default function AssemblyGuide({
                     >
                       <Wrench className="h-3 w-3 text-[#B45309]" />
                       {c.quantity}× {c.fastenerSpec}
+                      {c.fastenerDetail?.grade && (
+                        <span className="rounded bg-[#FEF3C7] px-1 py-0.5 font-mono text-[9px] font-semibold text-[#92400E]">
+                          {c.fastenerDetail.grade}
+                        </span>
+                      )}
                     </span>
                   ))}
                 </div>

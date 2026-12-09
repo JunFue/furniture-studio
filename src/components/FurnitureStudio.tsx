@@ -63,6 +63,7 @@ import {
 } from "@/types/buildProgress";
 import {
   formatDim,
+  type BuildCategory,
   type FurnitureBlueprint,
   type OptimizerSettings,
   type PresetKey,
@@ -85,6 +86,7 @@ const Viewport3D = dynamic(() => import("@/components/Viewport3D"), {
 type WorkspaceTab = "studio" | "cutlist" | "bom" | "assembly";
 
 export default function FurnitureStudio() {
+  const [selectedDomain, setSelectedDomain] = useState<BuildCategory | "all">("all");
   const [activePresetKey, setActivePresetKey] = useState<PresetKey | null>("bookshelf");
   const [blueprint, setBlueprint] = useState<FurnitureBlueprint>(() =>
     getPresetBlueprint("bookshelf")
@@ -480,10 +482,12 @@ export default function FurnitureStudio() {
       appendBuildLog(
         "ai_stream",
         "running",
-        "Computing deterministic board geometry & bay layout..."
+        "Computing deterministic 3D part geometry & connection layout..."
       );
       await sleepTick(35);
       if (controller.signal.aborted) return;
+
+      const categoryHint = selectedDomain === "all" ? undefined : selectedDomain;
 
       const next = generateOrRefineLocalParametric({
         prompt: activePrompt,
@@ -491,6 +495,7 @@ export default function FurnitureStudio() {
         currentBlueprint: activeMode === "refine" ? blueprint : undefined,
         hasImage: Boolean(referenceImage),
         scaleAnchor: cleanAnchor,
+        categoryHint,
       });
 
       setBuildMetrics({
@@ -565,6 +570,7 @@ export default function FurnitureStudio() {
             currentBlueprint: activeMode === "refine" ? blueprint : undefined,
             imageDataUrl: referenceImage?.dataUrl,
             scaleAnchor: cleanAnchor,
+            categoryHint: selectedDomain === "all" ? undefined : selectedDomain,
             forceLocal: false,
             stream: true,
           }),
@@ -835,7 +841,7 @@ export default function FurnitureStudio() {
                 JoineryLab
               </h1>
               <span className="hidden sm:inline-block rounded bg-[#FAF8F4] border border-[#E4DFD5] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#57534E]">
-                Parametric Studio
+                Universal 3D Builder
               </span>
             </div>
             <p className="truncate text-[11px] text-[#78716C]">
@@ -853,7 +859,7 @@ export default function FurnitureStudio() {
         <div className="flex items-center gap-2 shrink-0">
           {/* Unit Switch */}
           <div className="hidden md:inline-flex rounded-lg border border-[#E4DFD5] bg-[#FAF8F4] p-0.5">
-            {(["mm", "in"] as const).map((u) => (
+            {(["mm", "cm", "m", "in", "ft"] as const).map((u) => (
               <button
                 key={u}
                 id={`unit-toggle-${u}`}
@@ -980,6 +986,8 @@ export default function FurnitureStudio() {
             blueprint={blueprint}
             activePresetKey={activePresetKey}
             onSelectPreset={handleSelectPreset}
+            selectedDomain={selectedDomain}
+            onSelectDomain={setSelectedDomain}
             prompt={prompt}
             onPromptChange={setPrompt}
             mode={mode}
@@ -1003,6 +1011,7 @@ export default function FurnitureStudio() {
             onCancelBuild={handleCancelBuild}
             selectedPartId={selectedPartId}
             onSelectPart={setSelectedPartId}
+            onFocusPoint={(pt, span) => viewportActionsRef.current?.focusPoint(pt, span)}
             history={history}
             geminiAvailable={geminiAvailable}
             buildLogs={buildLogs}
@@ -1047,7 +1056,11 @@ export default function FurnitureStudio() {
                   { id: "studio", label: "3D Studio", Icon: Box },
                   {
                     id: "cutlist",
-                    label: `Cut-List (${cutResult.totalSheets}S / ${cutResult.totalLinearBars}B)`,
+                    label: `Cut-List (${cutResult.totalSheets}S / ${cutResult.totalLinearBars}B${
+                      cutResult.bulkByMaterial.length > 0
+                        ? ` / ${cutResult.bulkByMaterial.length}M`
+                        : ""
+                    })`,
                     Icon: Scissors,
                   },
                   {
@@ -1142,6 +1155,7 @@ export default function FurnitureStudio() {
                 showJoinery={showJoinery}
                 showDimensions={showDimensions}
                 showEdgeBanding={showEdgeBanding}
+                isVisible={activeTab === "studio"}
                 onToggleXray={() => setXrayMode((v) => !v)}
                 onToggleJoinery={() => setShowJoinery((v) => !v)}
                 onToggleDimensions={() => setShowDimensions((v) => !v)}
@@ -1244,7 +1258,7 @@ export default function FurnitureStudio() {
             ? () => {
                 setValidationOpen(false);
                 handleSubmitPrompt(
-                  "Fix all structural geometry collisions, floating parts, and unsupported spans while preserving overall furniture style and dimensions.",
+                  "Fix all structural geometry collisions, floating parts, and unsupported spans while preserving overall structural style and dimensions.",
                   "refine"
                 );
               }
@@ -1288,7 +1302,7 @@ export default function FurnitureStudio() {
       {toast && (
         <div
           role="status"
-          className={`no-print fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg backdrop-blur-sm ${
+          className={`no-print fixed top-16 right-4 z-50 max-w-sm rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg backdrop-blur-sm ${
             toast.tone === "error"
               ? "border-red-300 bg-red-50 text-red-900"
               : toast.tone === "warning"

@@ -1,6 +1,14 @@
+import {
+  buildGableHouseBlueprint,
+  buildModernBuildingBlueprint,
+  buildPaperCottageBlueprint,
+  buildPaperLanternBlueprint,
+  buildSteelPortalFrameBlueprint,
+} from "@/lib/domainGenerators";
 import { getPresetBlueprint } from "@/lib/presets";
 import type {
   AssemblyStep,
+  BuildCategory,
   Connection,
   FurnitureBlueprint,
   Material,
@@ -84,14 +92,91 @@ function toMm(value: number, unitRaw: string): number {
   const u = unitRaw.toLowerCase();
   if (u === "cm") return Math.round(value * 10);
   if (u === "m") return Math.round(value * 1000);
+  if (u === "ft" || u === "feet" || u === "foot" || u === "'") {
+    return Math.round(value * 304.8);
+  }
   if (u === "in" || u === "inch" || u === "inches" || u === '"') {
     return Math.round(value * 25.4);
   }
   return Math.round(value);
 }
 
-function detectArchetype(prompt: string, current?: FurnitureBlueprint): PresetKey {
+function archetypeFromBlueprint(current: FurnitureBlueprint): PresetKey {
+  const n = current.metadata.name.toLowerCase();
+  const cat = current.metadata.category;
+  if (n.includes("lantern") || n.includes("shoji")) return "paper_lantern";
+  if (n.includes("paper") || cat === "paper_craft") return "paper_cottage";
+  if (
+    n.includes("portal") ||
+    n.includes("warehouse") ||
+    n.includes("steel frame") ||
+    cat === "steel_structure"
+  ) {
+    return "steel_portal_frame";
+  }
+  if (n.includes("pavilion") || n.includes("modern") || n.includes("glass")) {
+    return "modern_glass_pavilion";
+  }
+  if (n.includes("gable") || n.includes("cabin") || n.includes("house") || cat === "building") {
+    return "timber_cabin_house";
+  }
+  if (n.includes("desk")) return "study_desk";
+  if (n.includes("tv") || n.includes("console")) return "tv_console";
+  if (n.includes("nightstand") || n.includes("bedside")) return "bedside_table";
+  if (n.includes("cabinet") || n.includes("credenza")) return "storage_cabinet";
+  return "bookshelf";
+}
+
+function detectArchetype(
+  prompt: string,
+  current?: FurnitureBlueprint,
+  categoryHint?: BuildCategory,
+  mode: "generate" | "refine" = "generate"
+): PresetKey {
   const p = prompt.toLowerCase();
+
+  // 1. Paper Craft explicit matches (before general "cottage"/"house")
+  if (
+    /\b(papercraft|paper[- ]craft|cardstock|origami|kirigami|paper house|paper cottage|paper lantern|paper model|paperfold|cardboard)\b/.test(
+      p
+    )
+  ) {
+    if (/\b(lantern|lamp|prism|tower|pagoda|shoji)\b/.test(p)) {
+      return "paper_lantern";
+    }
+    return "paper_cottage";
+  }
+
+  // 2. Structural Steel Frame explicit matches (kept distinct from steel furniture legs)
+  if (
+    /\b(steel frame|portal frame|i-beam|i beam|ibeam|wide[- ]flange|warehouse|hangar|industrial hall|steel truss|structural steel|steel structure|steel hall|steel building|steel bay|steel warehouse|steel barn|steel shed|steel workshop|steel canopy|gusset plate|base plate|anchor bolt|portal bay)\b/.test(
+      p
+    ) ||
+    (/\b(rivet|riveted|rivets|hex bolt|hex bolts|self-drilling screw)\b/.test(p) &&
+      /\b(steel|frame|beam|column|truss|structure|hall|shed|warehouse|portal)\b/.test(p))
+  ) {
+    return "steel_portal_frame";
+  }
+
+  // 3. Multi-story / Modern Glass / Commercial Buildings
+  if (
+    /\b(modern building|modern house|glass pavilion|glass house|office building|apartment|commercial building|skyscraper|multi[- ]story|multistory|two[- ]story|three[- ]story|\d+[-\s]*(?:story|stories|storey|floors?)|concrete frame|curtain wall|pavilion|villa)\b/.test(
+      p
+    )
+  ) {
+    return "modern_glass_pavilion";
+  }
+
+  // 4. Gable Houses / Cabins / Sheds
+  if (
+    /\b(gable house|gable cabin|cabin|cottage|house|home|tiny home|tiny house|bungalow|chalet|a[- ]frame|pitched roof|shed|barn|gazebo)\b/.test(
+      p
+    )
+  ) {
+    return "timber_cabin_house";
+  }
+
+  // 5. Furniture archetypes
   if (/\b(desk|workstation|writing table|study table|workbench)\b/.test(p)) {
     return "study_desk";
   }
@@ -107,12 +192,33 @@ function detectArchetype(prompt: string, current?: FurnitureBlueprint): PresetKe
   if (/\b(bookshelf|bookcase|shelving|shelf unit|etagere)\b/.test(p)) {
     return "bookshelf";
   }
+
+  // In refine mode, preserve existing blueprint archetype unless prompt explicitly switched
+  if (mode === "refine" && current) {
+    return archetypeFromBlueprint(current);
+  }
+
+  if (categoryHint === "paper_craft") {
+    return /\b(lantern|lamp|prism|tower|pagoda|shoji)\b/.test(p)
+      ? "paper_lantern"
+      : "paper_cottage";
+  }
+  if (categoryHint === "steel_structure") {
+    return "steel_portal_frame";
+  }
+  if (categoryHint === "building") {
+    return /\b(modern|glass|story|floors?|office|pavilion|concrete)\b/.test(p)
+      ? "modern_glass_pavilion"
+      : "timber_cabin_house";
+  }
+  if (current && mode !== "generate") {
+    return archetypeFromBlueprint(current);
+  }
+  if (categoryHint === "general") {
+    return "steel_portal_frame";
+  }
   if (current) {
-    const n = current.metadata.name.toLowerCase();
-    if (n.includes("desk")) return "study_desk";
-    if (n.includes("tv") || n.includes("console")) return "tv_console";
-    if (n.includes("nightstand") || n.includes("bedside")) return "bedside_table";
-    if (n.includes("cabinet") || n.includes("credenza")) return "storage_cabinet";
+    return archetypeFromBlueprint(current);
   }
   return "bookshelf";
 }
@@ -122,9 +228,9 @@ function parseDimensionFromPrompt(
   axisWords: string[]
 ): number | undefined {
   const joined = axisWords.join("|");
-  // e.g., "160cm wide", "width 1400mm", "width: 120cm", "1600 mm wide" (word boundary prevents matching "wider")
+  // e.g., "160cm wide", "width 1400mm", "width: 120cm", "1600 mm wide", "8m wide"
   const afterRegex = new RegExp(
-    `(\\d+(?:\\.\\d+)?)\\s*(mm|cm|m|in|inch|inches|")\\s*(?:${joined})\\b`,
+    `(\\d+(?:\\.\\d+)?)\\s*(mm|cm|m|ft|feet|foot|'|in|inch|inches|")\\s*(?:${joined})\\b`,
     "i"
   );
   const afterMatch = prompt.match(afterRegex);
@@ -132,7 +238,7 @@ function parseDimensionFromPrompt(
     return toMm(parseFloat(afterMatch[1]), afterMatch[2]);
   }
   const beforeRegex = new RegExp(
-    `\\b(?:${joined})\\s*(?:of|:|=|is)?\\s*(\\d+(?:\\.\\d+)?)\\s*(mm|cm|m|in|inch|inches|")`,
+    `\\b(?:${joined})\\s*(?:of|:|=|is)?\\s*(\\d+(?:\\.\\d+)?)\\s*(mm|cm|m|ft|feet|foot|'|in|inch|inches|")`,
     "i"
   );
   const beforeMatch = prompt.match(beforeRegex);
@@ -142,16 +248,116 @@ function parseDimensionFromPrompt(
   return undefined;
 }
 
+function parseTripleDimensions(prompt: string): {
+  widthMm?: number;
+  depthMm?: number;
+  heightMm?: number;
+} {
+  const m = prompt.match(
+    /(\d+(?:\.\d+)?)\s*(mm|cm|m|ft|feet|foot|in|inch|inches)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft|feet|foot|in|inch|inches)?(?:\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft|feet|foot|in|inch|inches)?)?/i
+  );
+  if (!m) return {};
+  const unit3 = m[6];
+  const unit2 = m[4] ?? unit3;
+  const unit1 = m[2] ?? unit2;
+  if (!unit1 && !unit2 && !unit3) return {};
+  const u1 = unit1 ?? "mm";
+  const u2 = unit2 ?? u1;
+  const widthMm = toMm(parseFloat(m[1]), u1);
+  const depthMm = toMm(parseFloat(m[3]), u2);
+  const heightMm = m[5] ? toMm(parseFloat(m[5]), unit3 ?? u2) : undefined;
+  return { widthMm, depthMm, heightMm };
+}
+
+function parseStories(
+  prompt: string,
+  currentStories?: number,
+  mode: "generate" | "refine" = "generate"
+): number | undefined {
+  if (
+    mode === "refine" &&
+    /\b(?:add|build)\s+(?:a\s+)?(?:second|2nd|extra|another)\s+(?:floor|story|storey|level)\b/i.test(
+      prompt
+    )
+  ) {
+    if (/\b(?:second|2nd)\b/i.test(prompt) && (currentStories ?? 1) < 2) {
+      return 2;
+    }
+    return Math.min(3, (currentStories ?? 1) + 1);
+  }
+  const m = prompt.match(
+    /\b(\d+|single|one|double|two|triple|three|four)\s*[-\s]*(?:story|stories|storey|storeys|floor|floors|levels?)\b/i
+  );
+  if (!m) return undefined;
+  const raw = m[1].toLowerCase();
+  const wordMap: Record<string, number> = {
+    single: 1,
+    one: 1,
+    double: 2,
+    two: 2,
+    triple: 3,
+    three: 3,
+    four: 4,
+  };
+  const val = wordMap[raw] ?? parseInt(raw, 10);
+  if (!Number.isFinite(val)) return undefined;
+  return Math.max(1, Math.min(3, val));
+}
+
+function parseBays(
+  prompt: string,
+  currentBays?: number,
+  mode: "generate" | "refine" = "generate"
+): number | undefined {
+  if (
+    mode === "refine" &&
+    /\b(?:add|extra|another|more)\s+(?:a\s+)?bay\b/i.test(prompt)
+  ) {
+    return Math.min(8, (currentBays ?? 2) + 1);
+  }
+  const m = prompt.match(/\b(\d+)\s*[-\s]*bays?\b/i);
+  if (!m) return undefined;
+  const val = parseInt(m[1], 10);
+  if (!Number.isFinite(val)) return undefined;
+  return Math.max(1, Math.min(8, val));
+}
+
+function detectFastenerStyle(
+  prompt: string,
+  current?: FurnitureBlueprint,
+  mode: "generate" | "refine" = "generate"
+): "hybrid" | "bolted" | "riveted" {
+  const p = prompt.toLowerCase();
+  const hasRivet = /\brivet(?:ed|s)?\b/.test(p);
+  const hasBoltedOnly =
+    /\b(all bolted|bolted only|bolts only|fully bolted|hex bolt(?:s|ed)?)\b/.test(p) &&
+    !hasRivet &&
+    !/\bhybrid\b/.test(p);
+  if (hasRivet && !/\b(hybrid|bolt(?:ed|s)?\s*(?:and|&|\+)\s*rivet)\b/.test(p)) {
+    return "riveted";
+  }
+  if (hasBoltedOnly) {
+    return "bolted";
+  }
+  if (mode === "refine" && current?.metadata.category === "steel_structure" && !/\bhybrid\b/.test(p)) {
+    const rivets = current.connections.filter((c) => c.jointType === "rivet").length;
+    const hexBolts = current.connections.filter((c) => c.jointType === "hex_bolt").length;
+    if (rivets === 0 && hexBolts > 0) return "bolted";
+    if (rivets > 0 && hexBolts === 0) return "riveted";
+  }
+  return "hybrid";
+}
+
 function parseDeltaFromPrompt(prompt: string, positiveWords: string[], negativeWords: string[]): number {
   for (const w of positiveWords) {
     const m = prompt.match(
-      new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(mm|cm|in|inch|inches)\\s*${w}\\b`, "i")
+      new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(mm|cm|m|ft|feet|foot|in|inch|inches)\\s*${w}\\b`, "i")
     );
     if (m) return toMm(parseFloat(m[1]), m[2]);
   }
   for (const w of negativeWords) {
     const m = prompt.match(
-      new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(mm|cm|in|inch|inches)\\s*${w}\\b`, "i")
+      new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(mm|cm|m|ft|feet|foot|in|inch|inches)\\s*${w}\\b`, "i")
     );
     if (m) return -toMm(parseFloat(m[1]), m[2]);
   }
@@ -1109,10 +1315,16 @@ export function generateOrRefineLocalParametric(params: {
   currentBlueprint?: FurnitureBlueprint;
   hasImage?: boolean;
   scaleAnchor?: ScaleAnchor;
+  categoryHint?: BuildCategory;
 }): FurnitureBlueprint {
   const prompt = params.prompt.trim();
   const lower = prompt.toLowerCase();
-  const archetype = detectArchetype(prompt, params.currentBlueprint);
+  const archetype = detectArchetype(
+    prompt,
+    params.currentBlueprint,
+    params.categoryHint,
+    params.mode
+  );
 
   // Base defaults per archetype
   const base =
@@ -1128,16 +1340,167 @@ export function generateOrRefineLocalParametric(params: {
   const deltaD = parseDeltaFromPrompt(prompt, ["deeper"], ["shallower"]);
   const deltaH = parseDeltaFromPrompt(prompt, ["taller", "higher"], ["shorter", "lower"]);
 
-  const explicitW = parseDimensionFromPrompt(prompt, ["wide", "width", "w"]);
-  const explicitD = parseDimensionFromPrompt(prompt, ["deep", "depth", "d"]);
-  const explicitH = parseDimensionFromPrompt(prompt, ["tall", "high", "height", "h"]);
+  const triple = parseTripleDimensions(prompt);
+  const explicitW = parseDimensionFromPrompt(prompt, ["wide", "width", "w", "span"]) ?? triple.widthMm;
+  const explicitD =
+    parseDimensionFromPrompt(prompt, ["deep", "depth", "d", "long", "length"]) ?? triple.depthMm;
+  const explicitH = parseDimensionFromPrompt(prompt, ["tall", "high", "height", "h"]) ?? triple.heightMm;
 
-  const widthMm =
-    params.scaleAnchor?.widthMm ?? explicitW ?? Math.max(350, curW + deltaW);
-  const depthMm =
-    params.scaleAnchor?.depthMm ?? explicitD ?? Math.max(250, curD + deltaD);
-  const heightMm =
-    params.scaleAnchor?.heightMm ?? explicitH ?? Math.max(360, curH + deltaH);
+  const isPaperCraft = archetype === "paper_cottage" || archetype === "paper_lantern";
+  const isSteelStructure = archetype === "steel_portal_frame";
+  const isBuilding = archetype === "timber_cabin_house" || archetype === "modern_glass_pavilion";
+
+  const clampDim = (val: number, min: number, max: number) =>
+    Math.max(min, Math.min(max, Math.round(val)));
+
+  const widthMm = isPaperCraft
+    ? params.scaleAnchor?.widthMm ?? clampDim(explicitW ?? curW + deltaW, 80, 700)
+    : isSteelStructure || isBuilding
+    ? params.scaleAnchor?.widthMm ?? clampDim(explicitW ?? curW + deltaW, 2400, 28000)
+    : params.scaleAnchor?.widthMm ?? explicitW ?? Math.max(350, curW + deltaW);
+
+  const depthMm = isPaperCraft
+    ? params.scaleAnchor?.depthMm ?? clampDim(explicitD ?? curD + deltaD, 80, 700)
+    : isSteelStructure || isBuilding
+    ? params.scaleAnchor?.depthMm ?? clampDim(explicitD ?? curD + deltaD, 2400, 28000)
+    : params.scaleAnchor?.depthMm ?? explicitD ?? Math.max(250, curD + deltaD);
+
+  const heightMm = isPaperCraft
+    ? params.scaleAnchor?.heightMm ?? clampDim(explicitH ?? curH + deltaH, 80, 700)
+    : isSteelStructure || isBuilding
+    ? params.scaleAnchor?.heightMm ?? clampDim(explicitH ?? curH + deltaH, 2200, 24000)
+    : params.scaleAnchor?.heightMm ?? explicitH ?? Math.max(360, curH + deltaH);
+
+  let inferredScaleNote: string | undefined;
+  if (params.hasImage) {
+    const anchored: string[] = [];
+    if (params.scaleAnchor?.widthMm) anchored.push(`width ${params.scaleAnchor.widthMm}mm`);
+    if (params.scaleAnchor?.depthMm) anchored.push(`depth ${params.scaleAnchor.depthMm}mm`);
+    if (params.scaleAnchor?.heightMm) anchored.push(`height ${params.scaleAnchor.heightMm}mm`);
+
+    if (anchored.length === 3) {
+      inferredScaleNote = `Scaled directly to user-provided anchors (${widthMm} × ${depthMm} × ${heightMm} mm).`;
+    } else {
+      const defaultsNote =
+        archetype === "paper_cottage"
+          ? "desktop 300gsm cardstock craft scale (~180×140×210mm)"
+          : archetype === "paper_lantern"
+          ? "tabletop shoji paper lantern scale (~110×110×210mm)"
+          : archetype === "steel_portal_frame"
+          ? "industrial steel portal frame bay geometry (~6m×8m×4.8m)"
+          : archetype === "timber_cabin_house"
+          ? "architectural residential cabin proportions (~4.2m×5.4m×4.1m)"
+          : archetype === "modern_glass_pavilion"
+          ? "modern multi-story structural bay proportions (~6.4m×5.2m)"
+          : archetype === "study_desk"
+          ? "standard ergonomic desk height (750mm) and workspace depth (650mm)"
+          : archetype === "tv_console"
+          ? "standard low media console height (520mm) and component depth (420mm)"
+          : archetype === "bedside_table"
+          ? "standard nightstand height (550mm) and bedside footprint (480×400mm)"
+          : archetype === "storage_cabinet"
+          ? "counter-height credenza proportions (900mm tall, 450mm deep)"
+          : "standard bookshelf depth (300mm) and vertical proportions";
+      inferredScaleNote =
+        anchored.length > 0
+          ? `Applied user scale anchor (${anchored.join(", ")}) and inferred remaining dimensions using ${defaultsNote}.`
+          : `Inferred proportions from reference image (${widthMm} × ${depthMm} × ${heightMm} mm) based on ${defaultsNote}.`;
+    }
+  }
+
+  // Dispatch non-furniture domains cleanly
+  const paperUnit = /\bcm\b/i.test(prompt) ? "cm" : "mm";
+  const archUnit = /\b(ft|feet|foot)\b/i.test(prompt) ? "ft" : "m";
+
+  if (archetype === "paper_cottage") {
+    return buildPaperCottageBlueprint({
+      widthMm,
+      depthMm,
+      heightMm,
+      units: paperUnit,
+      title: params.mode === "refine" && base.metadata.name ? base.metadata.name : undefined,
+      inferredScaleNote,
+    });
+  }
+
+  if (archetype === "paper_lantern") {
+    return buildPaperLanternBlueprint({
+      widthMm,
+      depthMm,
+      heightMm,
+      units: paperUnit,
+      title: params.mode === "refine" && base.metadata.name ? base.metadata.name : undefined,
+      inferredScaleNote,
+    });
+  }
+
+  if (archetype === "steel_portal_frame") {
+    const colZs = new Set(
+      base.parts
+        .filter((p) => p.id.startsWith("col-l-"))
+        .map((p) => Math.round(p.position[2]))
+    );
+    const existingBays = colZs.size >= 2 ? colZs.size - 1 : undefined;
+    const bays = parseBays(prompt, existingBays, params.mode);
+    const fastenerStyle = detectFastenerStyle(prompt, base, params.mode);
+    return buildSteelPortalFrameBlueprint({
+      widthMm,
+      depthMm,
+      heightMm,
+      bays,
+      fastenerStyle,
+      units: archUnit,
+      title:
+        params.mode === "refine" && base.metadata.name && !/rivet|bolt/i.test(lower)
+          ? base.metadata.name
+          : undefined,
+      inferredScaleNote,
+    });
+  }
+
+  if (archetype === "timber_cabin_house") {
+    const hasMasonryBase = base.materials.some((m) => m.type === "masonry");
+    const wallType = /\b(brick|masonry|stone|block|stucco)\b/i.test(lower)
+      ? "masonry"
+      : params.mode === "refine" &&
+        hasMasonryBase &&
+        !/\b(timber|wood|cladding)\b/i.test(lower)
+      ? "masonry"
+      : "sheet";
+    return buildGableHouseBlueprint({
+      widthMm,
+      depthMm,
+      heightMm,
+      wallType,
+      units: archUnit,
+      title: params.mode === "refine" && base.metadata.name ? base.metadata.name : undefined,
+      inferredScaleNote,
+    });
+  }
+
+  if (archetype === "modern_glass_pavilion") {
+    const slabCount = base.parts.filter((p) => p.id.startsWith("slab-")).length;
+    const existingStories = slabCount >= 2 ? slabCount - 1 : 2;
+    const stories = parseStories(prompt, existingStories, params.mode);
+    const hasExplicitH =
+      Boolean(params.scaleAnchor?.heightMm) || explicitH !== undefined || deltaH !== 0;
+    const targetHeightMm =
+      hasExplicitH || stories === undefined || stories === existingStories
+        ? heightMm
+        : undefined;
+    return buildModernBuildingBlueprint({
+      widthMm,
+      depthMm,
+      heightMm: targetHeightMm,
+      stories: stories ?? existingStories,
+      units: archUnit,
+      title:
+        params.mode === "refine" && base.metadata.name && stories === undefined
+          ? base.metadata.name
+          : undefined,
+      inferredScaleNote,
+    });
+  }
 
   const currentPrimarySheet = base.materials.find((m) => m.type === "sheet");
   const parsedThickness = parseThickness(prompt);
@@ -1151,33 +1514,6 @@ export function generateOrRefineLocalParametric(params: {
     pricePerSheet: currentPrimarySheet?.pricePerStockUnit ?? 92,
     woodGrain: currentPrimarySheet?.woodGrain ?? true,
   };
-
-  let inferredScaleNote: string | undefined;
-  if (params.hasImage) {
-    const anchored: string[] = [];
-    if (params.scaleAnchor?.widthMm) anchored.push(`width ${params.scaleAnchor.widthMm}mm`);
-    if (params.scaleAnchor?.depthMm) anchored.push(`depth ${params.scaleAnchor.depthMm}mm`);
-    if (params.scaleAnchor?.heightMm) anchored.push(`height ${params.scaleAnchor.heightMm}mm`);
-
-    if (anchored.length === 3) {
-      inferredScaleNote = `Scaled directly to user-provided anchors (${widthMm} × ${depthMm} × ${heightMm} mm).`;
-    } else {
-      const defaultsNote =
-        archetype === "study_desk"
-          ? "standard ergonomic desk height (750mm) and workspace depth (650mm)"
-          : archetype === "tv_console"
-          ? "standard low media console height (520mm) and component depth (420mm)"
-          : archetype === "bedside_table"
-          ? "standard nightstand height (550mm) and bedside footprint (480×400mm)"
-          : archetype === "storage_cabinet"
-          ? "counter-height credenza proportions (900mm tall, 450mm deep)"
-          : "standard bookshelf depth (300mm) and vertical proportions";
-      inferredScaleNote =
-        anchored.length > 0
-          ? `Applied user scale anchor (${anchored.join(", ")}) and inferred remaining dimensions using ${defaultsNote}.`
-          : `Inferred ergonomic proportions from reference image (${widthMm} × ${depthMm} × ${heightMm} mm) based on ${defaultsNote}.`;
-    }
-  }
 
   if (archetype === "study_desk") {
     return buildDeskFurniture({
@@ -1233,7 +1569,7 @@ export function generateOrRefineLocalParametric(params: {
 
   const includeBackPanel = !/no back|open back|without back|backless/i.test(lower);
 
-  const labelByType: Record<PresetKey, string> = {
+  const labelByType: Record<string, string> = {
     bookshelf: `Custom ${shelfLevels + 1}-Tier Bookshelf`,
     study_desk: "Custom Study Desk",
     tv_console: `Custom ${dividerCount + 1}-Bay TV Console`,
@@ -1261,7 +1597,7 @@ export function generateOrRefineLocalParametric(params: {
     title:
       params.mode === "refine" && base.metadata.name
         ? base.metadata.name
-        : labelByType[archetype],
+        : labelByType[archetype] ?? "Custom Parametric Build",
     description: `Parametric ${widthMm}×${depthMm}×${heightMm}mm ${archetype.replace("_", " ")} built in ${thicknessMm}mm ${materialSpec.name}${
       notes.length > 0 ? ` (${notes.join(", ")})` : ""
     }.`,

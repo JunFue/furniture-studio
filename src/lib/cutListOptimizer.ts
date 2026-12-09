@@ -5,12 +5,14 @@ import type {
   Material,
   OptimizerSettings,
   Part,
+  PartShape,
 } from "@/types/furniture";
 
 export interface PlacedSheetPart {
   partId: string;
   label: string;
   role: string;
+  shape?: PartShape;
   xMm: number;
   yMm: number;
   placedLengthMm: number; // horizontal extent on sheet (along stockLengthMm)
@@ -98,10 +100,33 @@ export interface MaterialLinearOptimization {
   oversizedPartIds: string[];
 }
 
+export interface BulkPartEstimate {
+  partId: string;
+  label: string;
+  role: string;
+  shape: PartShape;
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number;
+  areaM2: number;
+  volumeM3: number;
+}
+
+export interface MaterialBulkEstimate {
+  material: Material;
+  parts: BulkPartEstimate[];
+  totalParts: number;
+  totalAreaM2: number;
+  totalVolumeM3: number;
+  billingUnit: "m³" | "m²";
+  unitsRequired: number;
+}
+
 export interface CutListOptimizationResult {
   settings: OptimizerSettings;
   sheetsByMaterial: MaterialSheetOptimization[];
   linearByMaterial: MaterialLinearOptimization[];
+  bulkByMaterial: MaterialBulkEstimate[];
   totalSheets: number;
   totalLinearBars: number;
   overallSheetEfficiencyPct: number;
@@ -153,24 +178,6 @@ function splitFreeRect(
 ): { nextRects: FreeRect[]; cuts: CutLineSegment[] } {
   const remW = rect.w - pw - kerf;
   const remH = rect.h - ph - kerf;
-  const cuts: CutLineSegment[] = [];
-
-  if (rect.w - pw > 0.1) {
-    cuts.push({
-      x1: rect.x + pw + kerf / 2,
-      y1: rect.y,
-      x2: rect.x + pw + kerf / 2,
-      y2: rect.y + rect.h,
-    });
-  }
-  if (rect.h - ph > 0.1) {
-    cuts.push({
-      x1: rect.x,
-      y1: rect.y + ph + kerf / 2,
-      x2: rect.x + rect.w,
-      y2: rect.y + ph + kerf / 2,
-    });
-  }
 
   // Evaluate Horizontal vs Vertical guillotine split: pick whichever creates the larger max leftover area
   const horizRightArea = remW > 0 ? remW * ph : 0;
@@ -258,14 +265,29 @@ interface InternalSheetBin {
   cutLines: CutLineSegment[];
 }
 
+function getEffectiveSheetSettings(
+  material: Material,
+  settings: OptimizerSettings
+): { trim: number; kerf: number } {
+  const baseTrim = Math.max(0, settings.trimMm);
+  const baseKerf = Math.max(0, settings.kerfMm);
+
+  if (material.type === "paper_sheet") {
+    return {
+      trim: material.stockLengthMm <= 600 ? Math.min(baseTrim, 3) : baseTrim,
+      kerf: Math.min(baseKerf, 0.5),
+    };
+  }
+  return { trim: baseTrim, kerf: baseKerf };
+}
+
 function runGuillotinePack(
   parts: Part[],
   material: Material,
   settings: OptimizerSettings,
   sortMode: "area" | "maxSide" | "height"
 ): { sheets: SheetLayout[]; oversizedPartIds: string[] } {
-  const trim = Math.max(0, settings.trimMm);
-  const kerf = Math.max(0, settings.kerfMm);
+  const { trim, kerf } = getEffectiveSheetSettings(material, settings);
   const stockL = material.stockLengthMm;
   const stockW = material.stockWidthMm;
   const usableL = Math.max(10, stockL - 2 * trim);
@@ -352,6 +374,7 @@ function runGuillotinePack(
       partId: part.id,
       label: part.label,
       role: part.role,
+      shape: part.shape ?? "box",
       xMm: targetRect.x,
       yMm: targetRect.y,
       placedLengthMm: bestOrient.w,
@@ -371,6 +394,7 @@ function runGuillotinePack(
   }
 
   const totalAreaMm2 = stockL * stockW;
+  const minOffcutDim = material.type === "paper_sheet" ? 10 : 25;
   const sheets: SheetLayout[] = bins.map((bin, idx) => {
     const usedAreaMm2 = bin.placements.reduce(
       (acc, p) => acc + p.placedLengthMm * p.placedWidthMm,
@@ -388,7 +412,7 @@ function runGuillotinePack(
       kerfMm: kerf,
       placements: bin.placements,
       offcuts: bin.freeRects
-        .filter((r) => r.w >= 25 && r.h >= 25)
+        .filter((r) => r.w >= minOffcutDim && r.h >= minOffcutDim)
         .map((r) => ({ xMm: r.x, yMm: r.y, lengthMm: r.w, widthMm: r.h })),
       cutLines: bin.cutLines,
       usedAreaMm2,
@@ -408,7 +432,9 @@ export function optimizeSheetCuts(
   byMaterial: MaterialSheetOptimization[];
   oversizedParts: Array<{ partId: string; label: string; reason: string }>;
 } {
-  const sheetMaterials = blueprint.materials.filter((m) => m.type === "sheet");
+  const sheetMaterials = blueprint.materials.filter(
+    (m) => m.type === "sheet" || m.type === "paper_sheet" || m.type === "glass"
+  );
   const byMaterial: MaterialSheetOptimization[] = [];
   const oversizedParts: Array<{ partId: string; label: string; reason: string }> = [];
 
@@ -416,6 +442,7 @@ export function optimizeSheetCuts(
     const matParts = blueprint.parts.filter((p) => p.materialId === mat.id);
     if (matParts.length === 0) continue;
 
+    const { trim } = getEffectiveSheetSettings(mat, settings);
     const candidates = (["area", "maxSide", "height"] as const).map((mode) =>
       runGuillotinePack(matParts, mat, settings, mode)
     );
@@ -440,7 +467,7 @@ export function optimizeSheetCuts(
         oversizedParts.push({
           partId: part.id,
           label: part.label,
-          reason: `Part (${part.lengthMm}×${part.widthMm}mm) exceeds usable sheet (${mat.stockLengthMm - 2 * settings.trimMm}×${mat.stockWidthMm - 2 * settings.trimMm}mm) under current grain/trim rules.`,
+          reason: `Part (${part.lengthMm}×${part.widthMm}mm) exceeds usable sheet (${mat.stockLengthMm - 2 * trim}×${mat.stockWidthMm - 2 * trim}mm) under current grain/trim rules.`,
         });
       }
     }
@@ -473,7 +500,7 @@ export function optimizeLinearCuts(
   oversizedParts: Array<{ partId: string; label: string; reason: string }>;
 } {
   const linearMaterials = blueprint.materials.filter(
-    (m) => m.type === "lumber" || m.type === "metal_tube"
+    (m) => m.type === "lumber" || m.type === "metal_tube" || m.type === "steel_section"
   );
   const byMaterial: MaterialLinearOptimization[] = [];
   const oversizedParts: Array<{ partId: string; label: string; reason: string }> = [];
@@ -578,12 +605,70 @@ export function optimizeLinearCuts(
   return { byMaterial, oversizedParts };
 }
 
+export function optimizeBulkMaterials(
+  blueprint: FurnitureBlueprint
+): MaterialBulkEstimate[] {
+  const bulkMaterials = blueprint.materials.filter(
+    (m) => m.type === "concrete" || m.type === "masonry"
+  );
+  const byMaterial: MaterialBulkEstimate[] = [];
+
+  for (const mat of bulkMaterials) {
+    const matParts = blueprint.parts.filter((p) => p.materialId === mat.id);
+    if (matParts.length === 0) continue;
+
+    const parts: BulkPartEstimate[] = matParts.map((p) => {
+      const shape: PartShape = p.shape ?? "box";
+      const factor =
+        shape === "gable" || shape === "wedge"
+          ? 0.5
+          : shape === "cylinder"
+          ? Math.PI / 4
+          : 1.0;
+      const areaM2 = ((p.lengthMm * p.widthMm) / 1_000_000) * factor;
+      const volumeM3 = ((p.lengthMm * p.widthMm * p.thicknessMm) / 1_000_000_000) * factor;
+      return {
+        partId: p.id,
+        label: p.label,
+        role: p.role,
+        shape,
+        lengthMm: p.lengthMm,
+        widthMm: p.widthMm,
+        thicknessMm: p.thicknessMm,
+        areaM2,
+        volumeM3,
+      };
+    });
+
+    const totalAreaM2 = parts.reduce((s, p) => s + p.areaM2, 0);
+    const totalVolumeM3 = parts.reduce((s, p) => s + p.volumeM3, 0);
+    const billingUnit: "m³" | "m²" = mat.type === "concrete" ? "m³" : "m²";
+    const unitsRequired =
+      billingUnit === "m³"
+        ? Math.max(0.5, Math.ceil(totalVolumeM3 * 2) / 2)
+        : Math.max(1, Math.ceil(totalAreaM2));
+
+    byMaterial.push({
+      material: mat,
+      parts,
+      totalParts: parts.length,
+      totalAreaM2,
+      totalVolumeM3,
+      billingUnit,
+      unitsRequired,
+    });
+  }
+
+  return byMaterial;
+}
+
 export function optimizeCutList(
   blueprint: FurnitureBlueprint,
   settings: OptimizerSettings = { kerfMm: 3.2, trimMm: 5, respectGrain: true }
 ): CutListOptimizationResult {
   const sheetRes = optimizeSheetCuts(blueprint, settings);
   const linearRes = optimizeLinearCuts(blueprint, settings);
+  const bulkByMaterial = optimizeBulkMaterials(blueprint);
 
   const totalSheets = sheetRes.byMaterial.reduce((s, m) => s + m.sheets.length, 0);
   const totalLinearBars = linearRes.byMaterial.reduce((s, m) => s + m.bars.length, 0);
@@ -602,6 +687,7 @@ export function optimizeCutList(
     settings,
     sheetsByMaterial: sheetRes.byMaterial,
     linearByMaterial: linearRes.byMaterial,
+    bulkByMaterial,
     totalSheets,
     totalLinearBars,
     overallSheetEfficiencyPct,
@@ -609,3 +695,4 @@ export function optimizeCutList(
     oversizedParts: [...sheetRes.oversizedParts, ...linearRes.oversizedParts],
   };
 }
+

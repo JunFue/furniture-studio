@@ -106,7 +106,8 @@ export default function BomView({
                   </td>
                   <td className="px-4 py-2.5 font-mono font-semibold text-[#1C1917]">
                     {item.unitsRequired}{" "}
-                    {item.unitsRequired === 1
+                    {item.unitsRequired === 1 &&
+                    (item.unitLabel === "sheets" || item.unitLabel === "lengths")
                       ? item.unitLabel.replace(/s$/, "")
                       : item.unitLabel}
                   </td>
@@ -178,10 +179,61 @@ export default function BomView({
           )}
         </section>
 
-        <section className="rounded-xl border border-[#E4DFD5] bg-white p-4 shadow-xs">
-          <h3 className="text-sm font-semibold text-[#1C1917] mb-3">
-            Joinery Hardware &amp; Fasteners
-          </h3>
+        <section
+          id="bom-hardware-section"
+          className="rounded-xl border border-[#E4DFD5] bg-white p-4 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h3 className="text-sm font-semibold text-[#1C1917]">
+              Connection Hardware &amp; Fasteners
+            </h3>
+            <span className="font-mono text-[11px] text-[#78716C]">
+              {bom.totalFasteners} primary joints
+            </span>
+          </div>
+
+          {(bom.fastenerBreakdown.bolts > 0 ||
+            bom.fastenerBreakdown.nuts > 0 ||
+            bom.fastenerBreakdown.washers > 0 ||
+            bom.fastenerBreakdown.rivets > 0 ||
+            bom.fastenerBreakdown.screws > 0) && (
+            <div
+              id="bom-fastener-breakdown"
+              className="mb-3 flex flex-wrap gap-1.5 rounded-lg border border-[#E4DFD5] bg-[#FAF8F4] p-2 font-mono text-[11px]"
+            >
+              {bom.fastenerBreakdown.bolts > 0 && (
+                <span className="rounded bg-white border border-[#E4DFD5] px-2 py-0.5 font-semibold text-[#1E3A8A]">
+                  Bolts: {bom.fastenerBreakdown.bolts}
+                </span>
+              )}
+              {bom.fastenerBreakdown.nuts > 0 && (
+                <span className="rounded bg-white border border-[#E4DFD5] px-2 py-0.5 font-semibold text-[#065F46]">
+                  Hex Nuts: {bom.fastenerBreakdown.nuts}
+                </span>
+              )}
+              {bom.fastenerBreakdown.washers > 0 && (
+                <span className="rounded bg-white border border-[#E4DFD5] px-2 py-0.5 font-semibold text-[#92400E]">
+                  Washers: {bom.fastenerBreakdown.washers}
+                </span>
+              )}
+              {bom.fastenerBreakdown.rivets > 0 && (
+                <span className="rounded bg-white border border-[#E4DFD5] px-2 py-0.5 font-semibold text-[#B45309]">
+                  Rivets: {bom.fastenerBreakdown.rivets}
+                </span>
+              )}
+              {bom.fastenerBreakdown.screws > 0 && (
+                <span className="rounded bg-white border border-[#E4DFD5] px-2 py-0.5 font-semibold text-[#3F6212]">
+                  Screws: {bom.fastenerBreakdown.screws}
+                </span>
+              )}
+              {bom.fastenerBreakdown.other > 0 && (
+                <span className="rounded bg-white border border-[#E4DFD5] px-2 py-0.5 text-[#57534E]">
+                  Other: {bom.fastenerBreakdown.other}
+                </span>
+              )}
+            </div>
+          )}
+
           {bom.hardware.length === 0 ? (
             <p className="text-xs text-[#78716C]">
               No fastener connections defined.
@@ -193,13 +245,19 @@ export default function BomView({
                   key={hw.key}
                   className="flex items-start justify-between gap-2 rounded-lg border border-[#E4DFD5] bg-[#FAF8F4] px-3 py-2 text-xs"
                 >
-                  <div>
+                  <div className="min-w-0">
                     <p className="font-semibold text-[#1C1917]">
                       {hw.fastenerSpec}
                     </p>
                     <p className="text-[11px] capitalize text-[#78716C]">
-                      {hw.jointType.replace("_", " ")} · {hw.connectionCount} joint group(s)
+                      {hw.jointType.replace(/_/g, " ")} · {hw.connectionCount} joint group(s)
                     </p>
+                    {hw.kitBreakdown && (
+                      <p className="mt-1 font-mono text-[10px] text-[#57534E]">
+                        Kit: {hw.kitBreakdown}
+                        {hw.fastenerDetail?.grade ? ` · ${hw.fastenerDetail.grade}` : ""}
+                      </p>
+                    )}
                   </div>
                   <span className="shrink-0 rounded-md bg-white border border-[#E4DFD5] px-2 py-0.5 font-mono font-semibold text-[#1C1917]">
                     {hw.totalQuantity}×

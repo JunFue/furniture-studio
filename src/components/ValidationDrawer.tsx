@@ -62,8 +62,8 @@ export default function ValidationDrawer({
                 All Structural Checks Passed
               </p>
               <p className="mt-1 text-xs text-emerald-800">
-                Zero floating parts, zero AABB collisions (&gt; 1mm), and all horizontal
-                spans are safely supported.
+                Zero floating parts, zero geometry collisions above domain tolerance,
+                and all spans are safely supported.
               </p>
             </div>
           ) : (

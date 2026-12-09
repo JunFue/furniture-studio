@@ -2,6 +2,7 @@ import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
   FurnitureBlueprintSchema,
   normalizeRawBlueprint,
+  type BuildCategory,
   type FurnitureBlueprint,
   type ScaleAnchor,
   type ValidationResult,
@@ -73,10 +74,14 @@ export const FURNITURE_RESPONSE_JSON_SCHEMA = {
       properties: {
         name: { type: "string" },
         description: { type: "string" },
+        category: {
+          type: "string",
+          enum: ["furniture", "paper_craft", "steel_structure", "building", "general"],
+        },
         overallWidthMm: { type: "number" },
         overallDepthMm: { type: "number" },
         overallHeightMm: { type: "number" },
-        units: { type: "string", enum: ["mm", "in"] },
+        units: { type: "string", enum: ["mm", "cm", "m", "in", "ft"] },
         difficulty: {
           type: "string",
           enum: ["beginner", "intermediate", "advanced"],
@@ -103,7 +108,19 @@ export const FURNITURE_RESPONSE_JSON_SCHEMA = {
         properties: {
           id: { type: "string" },
           name: { type: "string" },
-          type: { type: "string", enum: ["sheet", "lumber", "metal_tube"] },
+          type: {
+            type: "string",
+            enum: [
+              "sheet",
+              "lumber",
+              "metal_tube",
+              "paper_sheet",
+              "steel_section",
+              "concrete",
+              "masonry",
+              "glass",
+            ],
+          },
           thicknessMm: { type: "number" },
           stockWidthMm: { type: "number" },
           stockLengthMm: { type: "number" },
@@ -138,6 +155,10 @@ export const FURNITURE_RESPONSE_JSON_SCHEMA = {
           label: { type: "string" },
           role: { type: "string" },
           materialId: { type: "string" },
+          shape: {
+            type: "string",
+            enum: ["box", "i_beam", "cylinder", "gable", "wedge"],
+          },
           lengthMm: { type: "number" },
           widthMm: { type: "number" },
           thicknessMm: { type: "number" },
@@ -190,6 +211,21 @@ export const FURNITURE_RESPONSE_JSON_SCHEMA = {
               "l_bracket",
               "dado",
               "cam_lock",
+              "glue_tab",
+              "fold_crease",
+              "slot_tab",
+              "bolted_gusset",
+              "weld",
+              "base_plate",
+              "framing_nail",
+              "joist_hanger",
+              "anchor_bolt",
+              "mortar",
+              "glazing_seal",
+              "hex_bolt",
+              "rivet",
+              "self_drilling_screw",
+              "splice_plate",
             ],
           },
           fastenerSpec: { type: "string" },
@@ -199,6 +235,32 @@ export const FURNITURE_RESPONSE_JSON_SCHEMA = {
             items: { type: "array", items: { type: "number" } },
           },
           notes: { type: "string" },
+          fastenerDetail: {
+            type: "object",
+            additionalProperties: false,
+            required: ["kind", "diameterMm", "lengthMm"],
+            properties: {
+              kind: {
+                type: "string",
+                enum: [
+                  "hex_bolt_nut",
+                  "anchor_bolt_nut",
+                  "rivet",
+                  "hex_screw",
+                  "wood_screw",
+                  "dowel",
+                  "weld_bead",
+                ],
+              },
+              diameterMm: { type: "number" },
+              lengthMm: { type: "number" },
+              grade: { type: "string" },
+              includeNut: { type: "boolean" },
+              includeWasher: { type: "boolean" },
+              axis: { type: "array", items: { type: "number" } },
+              plateSizeMm: { type: "array", items: { type: "number" } },
+            },
+          },
         },
       },
     },
@@ -220,43 +282,57 @@ export const FURNITURE_RESPONSE_JSON_SCHEMA = {
   },
 } as const;
 
-const SYSTEM_INSTRUCTION = `You are a master furniture engineer, cabinetmaker, and CAD systems architect.
-Your job is to output a buildable, structurally sound Parametric Assembly JSON Blueprint composed of real-world stock materials (sheet goods, dimensional lumber, steel square tubing).
+const SYSTEM_INSTRUCTION = `You are a master structural engineer, architectural fabricator, papercraft pattern designer, cabinetmaker, and CAD systems architect.
+Your job is to output a buildable, structurally sound Parametric Assembly JSON Blueprint across any physical build domain (paper crafts, detailed structural steel frames, buildings/houses, and furniture), composed of real-world stock materials.
 
 STRICT COORDINATE & GEOMETRY CONVENTION (MILLIMETERS):
-1. All dimensions and coordinates are in millimeters (mm). Floor plane is y = 0.
-2. Furniture is centered around x = 0 (left/right width) and z = 0 (back/front depth), resting flush on y = 0.
-3. Each part's "position": [x, y, z] is the EXACT GEOMETRIC CENTER of that board.
-4. Before rotation, a board's local box axes are:
+1. All dimensions and coordinates are in millimeters (mm). Floor/ground plane is y = 0.
+2. Structures are centered around x = 0 (left/right width) and z = 0 (back/front depth), resting flush on y = 0.
+3. Each part's "position": [x, y, z] is the EXACT GEOMETRIC CENTER of that part's bounding volume.
+4. Before rotation, a part's local axes are:
    - Local X = lengthMm
    - Local Y = thicknessMm
    - Local Z = widthMm
-5. "rotation": [rx, ry, rz] is in RADIANS (Euler XYZ):
-   - Horizontal panel (shelf, top, bottom deck): [0, 0, 0] -> world size (lengthMm, thicknessMm, widthMm)
-   - Vertical left/right side panel or divider: [0, 0, 1.5707963] -> world size (thicknessMm, lengthMm, widthMm)
-   - Vertical front/back panel or front/rear plinth: [1.5707963, 0, 0] -> world size (lengthMm, widthMm, thicknessMm)
-   - Horizontal side rail/stretcher running along Z: [0, 1.5707963, 0] -> world size (widthMm, thicknessMm, lengthMm)
-   - Vertical leg: [0, 0, 1.5707963] -> world size (thicknessMm, lengthMm, widthMm)
+5. "shape" options (default "box"):
+   - "box": rectangular panel, slab, plate, wall, or bar.
+   - "i_beam": structural steel wide-flange I-beam/H-column (flanges along local +-Y, web across local Y).
+   - "cylinder": circular tube, column, post, or rod (axis along local X = lengthMm).
+   - "gable": symmetrical triangular prism whose base spans [-lengthMm/2 .. +lengthMm/2] at local Z = +widthMm/2 and whose apex lies at local X = 0, Z = -widthMm/2 (thickness = thicknessMm along local Y). With rotation [1.5707963, 0, 0], local -Z maps to world +Y, so base sits at the bottom and triangular peak points +Y!
+   - "wedge": right-triangular prism with right angle at (-lengthMm/2, +widthMm/2) tapering to (+lengthMm/2, +widthMm/2) and (-lengthMm/2, -widthMm/2).
+6. "rotation": [rx, ry, rz] is in RADIANS (Euler XYZ):
+   - Horizontal panel/slab/deck: [0, 0, 0] -> world size (lengthMm, thicknessMm, widthMm)
+   - Vertical left/right side wall, column, or plate: [0, 0, 1.5707963] -> world size (thicknessMm, lengthMm, widthMm)
+   - Vertical front/back panel, gable triangle, or transverse gusset: [1.5707963, 0, 0] -> world size (lengthMm, widthMm, thicknessMm)
+   - Horizontal beam/purlin running along Z: [0, 1.5707963, 0] -> world size (widthMm, thicknessMm, lengthMm)
+   - Sloped rafter in XY plane: [0, 0, +-slopeAngleRad]
 
-EXACT FLUSH ARITHMETIC (NO OVERLAPS > 1mm, NO FLOATING PARTS):
-- Example: A cabinet W=1000mm, D=400mm, H=800mm made of 18mm sheet:
-  - Left side (H=800, D=400, T=18): rot=[0,0,1.5707963], pos=[-(1000/2 - 18/2), 800/2, 0] = [-491, 400, 0]. Occupies X=[-500..-482], Y=[0..800].
-  - Right side: pos=[491, 400, 0]. Occupies X=[482..500], Y=[0..800].
-  - Top panel fitting BETWEEN sides: lengthMm = 1000 - 36 = 964mm, widthMm = 400, thicknessMm = 18, rot=[0,0,0], pos=[0, 800 - 9, 0] = [0, 791, 0]. Occupies X=[-482..482], Y=[782..800]. Zero overlap!
-  - Or Top panel resting ON TOP of shorter sides (H_side = 800 - 18 = 782): side posY = 391, top lengthMm = 1000, pos=[0, 791, 0].
-  - Back panel (6mm): fits behind shelves inside sides (X=[-482..482] -> lengthMm=964, Z=[-200..-194] -> posZ=-197, rot=[1.5707963,0,0]), and interior shelves reduce widthMm by 6mm (394mm, posZ=+3) so they meet the 6mm back panel flush without colliding!
-- Every single part MUST touch y=0 OR be in flush contact (gap <= 2mm) with a grounded vertical support!
-- Avoid unsupported horizontal spans > 900mm for 18mm plywood or > 600mm for 12mm plywood: add center vertical dividers or longitudinal aprons/stretchers underneath!
+EXACT FLUSH ARITHMETIC & STRUCTURAL SUPPORT (ZERO COLLISIONS, ZERO FLOATING PARTS):
+- Every single part MUST touch y=0 OR be in flush contact (gap <= tolerance) with a grounded support! Do NOT overlap parts unintentionally.
+- When building sloped pitched roofs or triangles, compute exact sine/cosine offsets (sin(alpha), cos(alpha)) so rafters and roof sheets kiss the gable walls or beams flush with zero triangle-vs-box intersection.
 
-MATERIALS & REAL-WORLD STOCK:
-- Sheet goods: standard stockLengthMm=2440, stockWidthMm=1220.
-- Lumber/metal_tube: stockLengthMm=2400 or 3000, stockWidthMm=thicknessMm.
-- Provide realistic 6-digit hex colorHex (e.g. #DEC29B birch, #7C5338 walnut, #C99E67 oak, #C48F65 marine ply, #27272A matte black steel).
+DOMAIN SPECIFICATIONS (SET metadata.category ACCORDINGLY):
+1. PAPER CRAFT ("category": "paper_craft", tabletop scale ~80–700mm):
+   - Use "paper_sheet" materials (0.3–1.5mm thick) on standard stock (210×297mm A4 or 297×420mm A3).
+   - Specify joints using "glue_tab", "fold_crease", or "slot_tab". Keep tight flush tolerances (<= 0.4mm).
+2. STRUCTURAL STEEL FRAME ("category": "steel_structure", meter scale ~3000–28000mm):
+   - Ground "concrete" pad footings on y=0, topped flush with steel "sheet" base plates (12–20mm), wide-flange "steel_section" (shape="i_beam") columns and rafters, eave knee gusset plates, ridge apex splice plates, wind-brace gussets, and "metal_tube" purlins/struts/diagonal braces.
+   - CRITICAL CONNECTION DETAIL RULE FOR STEEL: Every structural joint MUST model BOTH the physical gusset/splice/base plate parts AND itemized fastener connections with complete "fastenerDetail" metadata (kind, diameterMm, lengthMm, grade, includeNut, includeWasher, axis, plateSizeMm) and explicit anchorPoints at every real bolt, anchor bolt, rivet, or self-drilling screw position:
+     - Base plate to concrete footing: jointType="base_plate", fastenerDetail={ kind: "anchor_bolt_nut", diameterMm: 20, lengthMm: 75, grade: "ASTM F1554 Gr.55", includeNut: true, includeWasher: true, axis: [0, 1, 0] }, 4 anchorPoints per plate on top of base plate (y = colBaseY).
+     - Eave knee gusset & apex splice plate connections: jointType="hex_bolt" or "splice_plate" or "rivet", fastenerDetail with kind="hex_bolt_nut" or "rivet", axis=[0, 0, 1] centered at the joint mid-plane with 4–8 anchorPoints per plate.
+     - Wind-brace gusset rivets: jointType="rivet" (or "hex_bolt"), fastenerDetail with kind="rivet" (or "hex_bolt_nut"), axis=[1, 0, 0].
+     - Purlin / eave strut cleats: jointType="self_drilling_screw", fastenerDetail={ kind: "hex_screw", diameterMm: 8, lengthMm: 38, grade: "410 SS", includeNut: false, includeWasher: true, axis: [0, 1, 0] }.
+3. BUILDINGS & HOUSES ("category": "building", meter scale ~2600–24000mm):
+   - Use "concrete" slabs, "lumber"/"steel_section"/"masonry" structure, "glass" curtain/window glazing, and flush roof panels/rafters.
+4. FURNITURE ("category": "furniture", millimeter/inch scale):
+   - Standard 1220×2440mm sheet goods, 2400/3000mm lumber or metal_tube, wood/pocket/dado/cam joinery, and safe unsupported spans (<=900mm for 18mm sheet).
+
+MATERIALS & STOCK:
+- Provide realistic 6-digit hex colors (e.g. #DEC29B birch, #7C5338 walnut, #334155 structural steel, #CBD5E1 concrete, #9A5B47 clay brick, #A7D8DE glazing, #F4EFE6 300gsm cardstock).
 
 VISION & SCALE ANCHORS:
-- If an image is provided, faithfully match its architectural form, bay layout, leg style, and shelf/cabinet arrangement.
-- If the user provides target scale anchor dimensions (Width, Depth, or Height), obey those exact dimensions.
-- If the user leaves dimensions unspecified when uploading an image, infer realistic ergonomic woodworking dimensions (e.g., desk height 750mm, counter/credenza height 900mm, TV console height 500–550mm, shelf depth 300–350mm, bedside height 550mm) and clearly explain your proportional assumptions in metadata.inferredScaleNote.`;
+- If an image is provided, faithfully match its structural form, bays, fenestration, or joinery arrangement.
+- If the user provides target scale anchor dimensions (Width, Depth, Height), obey those exact dimensions.
+- If dimensions are unspecified when uploading an image, infer realistic domain-appropriate dimensions and explain assumptions in metadata.inferredScaleNote.`;
 
 export type GeminiClientLike = Pick<GoogleGenAI, "models">;
 
@@ -299,6 +375,7 @@ export interface GeminiGenerateParams {
   imageBase64?: string;
   imageMimeType?: string;
   scaleAnchor?: ScaleAnchor;
+  categoryHint?: BuildCategory;
   apiKey: string;
   onEvent?: (event: GenerateStreamEvent) => void;
   abortSignal?: AbortSignal;
@@ -1068,21 +1145,25 @@ export async function generateOrRefineWithGemini(
     ].join(" · "),
   });
 
+  const domainLine = params.categoryHint
+    ? `\nTarget Build Domain: ${params.categoryHint}`
+    : "";
+
   let userPrompt = "";
   if (params.mode === "refine" && params.currentBlueprint) {
-    userPrompt = `REFINE EXISTING FURNITURE BLUEPRINT.
+    userPrompt = `REFINE EXISTING PARAMETRIC 3D BLUEPRINT.
 Current Blueprint JSON:
 ${JSON.stringify(params.currentBlueprint)}
 
-User Refinement Request: "${params.prompt || "Improve structural strength and proportions"}"${anchorText}
+User Refinement Request: "${params.prompt || "Improve structural strength and proportions"}"${anchorText}${domainLine}
 ${hasImage ? "\nUse the attached reference image for visual alignment alongside the refinement instructions." : ""}
-Preserve existing material IDs/styles unless asked to change them. Recalculate ALL affected part lengths, positions, anchorPoints, and overallWidthMm/DepthMm/HeightMm so every joint fits flush with ZERO overlaps > 1mm and ZERO floating parts.`;
+Preserve existing material IDs/styles unless asked to change them. Recalculate ALL affected part lengths, positions, shapes, anchorPoints, fastenerDetail, and overallWidthMm/DepthMm/HeightMm so every joint fits flush with ZERO overlaps > tolerance and ZERO floating parts.`;
   } else {
-    userPrompt = `GENERATE NEW PARAMETRIC FURNITURE BLUEPRINT.
-User Request: "${params.prompt || "Design a functional modern wooden piece matching the attached reference image"}"${anchorText}
+    userPrompt = `GENERATE NEW PARAMETRIC 3D BLUEPRINT.
+User Request: "${params.prompt || "Design a functional buildable structure matching the attached reference image"}"${anchorText}${domainLine}
 ${
   hasImage && !anchorText
-    ? "\nAn image is attached with NO explicit scale anchors: infer standard ergonomic proportions and explain them in metadata.inferredScaleNote."
+    ? "\nAn image is attached with NO explicit scale anchors: infer realistic domain-appropriate dimensions and explain them in metadata.inferredScaleNote."
     : ""
 }
 Output the complete Parametric Assembly JSON strictly matching the schema.`;
@@ -1202,7 +1283,7 @@ Output the complete Parametric Assembly JSON strictly matching the schema.`;
     });
 
     const report = formatValidationReportForAI(validation, blueprint);
-    const repairPrompt = `STRUCTURAL VALIDATION FAILED. Fix all geometry errors below while keeping the intended furniture design intact.
+    const repairPrompt = `STRUCTURAL VALIDATION FAILED. Fix all geometry errors below while keeping the intended structural design intact.
 
 Validation Report:
 ${report}
@@ -1211,9 +1292,9 @@ Flawed Blueprint JSON:
 ${JSON.stringify(blueprint)}
 
 Instructions:
-- Eliminate all AABB collisions (> 1mm overlap) by adjusting part lengths or positions so panels butt cleanly (or declare dado joints <= 8mm).
-- Ensure every part rests on y = 0 or touches a floor-supported part within <= 2mm.
-- Fix any unsupported horizontal spans by adding dividers/aprons or tightening shelf spans.
+- Eliminate all part collisions above domain tolerance by adjusting part lengths, shapes, or positions so components butt cleanly (or declare structural joints like dado/bolted_gusset/base_plate/rivet/hex_bolt/glazing_seal).
+- Ensure every part rests on y = 0 or touches a ground-supported member flush within tolerance.
+- Fix any unsupported horizontal spans by adding dividers, columns, purlins, aprons, or trusses.
 Return the corrected complete Blueprint JSON.`;
 
     try {

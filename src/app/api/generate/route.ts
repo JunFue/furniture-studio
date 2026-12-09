@@ -9,7 +9,7 @@ import {
 import { generateOrRefineLocalParametric } from "@/lib/parametricFallback";
 import { validateBlueprint } from "@/lib/validator";
 import type { GenerateStreamEvent } from "@/types/buildProgress";
-import { FurnitureBlueprintSchema } from "@/types/furniture";
+import { BuildCategorySchema, FurnitureBlueprintSchema } from "@/types/furniture";
 
 const RequestSchema = z.object({
   prompt: z.string().default(""),
@@ -23,6 +23,7 @@ const RequestSchema = z.object({
       heightMm: z.number().positive().optional(),
     })
     .optional(),
+  categoryHint: BuildCategorySchema.optional(),
   forceLocal: z.boolean().optional(),
   stream: z.boolean().optional(),
 });
@@ -65,6 +66,7 @@ export async function POST(req: NextRequest) {
       currentBlueprint,
       imageDataUrl,
       scaleAnchor,
+      categoryHint,
       forceLocal,
       stream,
     } = parsed.data;
@@ -123,6 +125,7 @@ export async function POST(req: NextRequest) {
                 imageBase64: base64,
                 imageMimeType: mimeType,
                 scaleAnchor,
+                categoryHint,
                 apiKey,
                 onEvent: emit,
                 abortSignal: req.signal,
@@ -148,14 +151,14 @@ export async function POST(req: NextRequest) {
                     : "Prepared local parametric generation",
                 detail: imageDataUrl
                   ? "Reference scale constraints applied"
-                  : "Deterministic woodworking engine",
+                  : "Deterministic parametric CAD engine",
               });
 
               emit({
                 type: "log",
                 stage: "ai_stream",
                 status: "running",
-                title: "Computing board coordinates, bays & stock materials...",
+                title: "Computing component coordinates, connections & stock materials...",
               });
 
               const blueprint = generateOrRefineLocalParametric({
@@ -164,6 +167,7 @@ export async function POST(req: NextRequest) {
                 currentBlueprint,
                 hasImage: Boolean(imageDataUrl),
                 scaleAnchor,
+                categoryHint,
               });
 
               if (req.signal.aborted) {
@@ -257,6 +261,7 @@ export async function POST(req: NextRequest) {
           imageBase64: base64,
           imageMimeType: mimeType,
           scaleAnchor,
+          categoryHint,
           apiKey,
           abortSignal: req.signal,
         });
@@ -298,6 +303,7 @@ export async function POST(req: NextRequest) {
       currentBlueprint,
       hasImage: Boolean(imageDataUrl),
       scaleAnchor,
+      categoryHint,
     });
     const validation = validateBlueprint(blueprint);
 

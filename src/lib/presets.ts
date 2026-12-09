@@ -1,7 +1,15 @@
-import type { FurnitureBlueprint, PresetKey } from "@/types/furniture";
+import {
+  buildGableHouseBlueprint,
+  buildModernBuildingBlueprint,
+  buildPaperCottageBlueprint,
+  buildPaperLanternBlueprint,
+  buildSteelPortalFrameBlueprint,
+} from "@/lib/domainGenerators";
+import type { BuildCategory, FurnitureBlueprint, PresetKey } from "@/types/furniture";
 
 export interface PresetEntry {
   key: PresetKey;
+  category: BuildCategory;
   shortLabel: string;
   tagline: string;
   blueprint: FurnitureBlueprint;
@@ -1707,33 +1715,73 @@ const STORAGE_CABINET_BLUEPRINT: FurnitureBlueprint = {
 export const PRESET_LIST: PresetEntry[] = [
   {
     key: "bookshelf",
+    category: "furniture",
     shortLabel: "Bookshelf",
     tagline: "900 × 300 × 1800 mm · 18mm Birch",
     blueprint: BOOKSHELF_BLUEPRINT,
   },
   {
     key: "study_desk",
+    category: "furniture",
     shortLabel: "Study Desk",
     tagline: "1400 × 650 × 750 mm · Oak & Steel",
     blueprint: STUDY_DESK_BLUEPRINT,
   },
   {
     key: "tv_console",
+    category: "furniture",
     shortLabel: "TV Console",
     tagline: "1600 × 420 × 520 mm · Walnut",
     blueprint: TV_CONSOLE_BLUEPRINT,
   },
   {
     key: "bedside_table",
+    category: "furniture",
     shortLabel: "Bedside Table",
     tagline: "480 × 400 × 550 mm · Maple",
     blueprint: BEDSIDE_TABLE_BLUEPRINT,
   },
   {
     key: "storage_cabinet",
+    category: "furniture",
     shortLabel: "Storage Cabinet",
     tagline: "1200 × 450 × 900 mm · Marine Ply",
     blueprint: STORAGE_CABINET_BLUEPRINT,
+  },
+  {
+    key: "paper_cottage",
+    category: "paper_craft",
+    shortLabel: "Paper Cottage",
+    tagline: "178 × 140 × 168 mm · A4 Cardstock",
+    blueprint: buildPaperCottageBlueprint(),
+  },
+  {
+    key: "paper_lantern",
+    category: "paper_craft",
+    shortLabel: "Paper Lantern",
+    tagline: "160 × 160 × 240 mm · Kraft & Vellum",
+    blueprint: buildPaperLanternBlueprint(),
+  },
+  {
+    key: "steel_portal_frame",
+    category: "steel_structure",
+    shortLabel: "Steel Frame Hall",
+    tagline: "6.0 × 8.0 × 4.5 m · Bolted & Riveted I-Beams",
+    blueprint: buildSteelPortalFrameBlueprint(),
+  },
+  {
+    key: "timber_cabin_house",
+    category: "building",
+    shortLabel: "Gable Cabin House",
+    tagline: "4.8 × 6.0 × 4.1 m · Timber & SIP",
+    blueprint: buildGableHouseBlueprint(),
+  },
+  {
+    key: "modern_glass_pavilion",
+    category: "building",
+    shortLabel: "2-Story Glass House",
+    tagline: "6.4 × 5.2 × 5.8 m · Steel, Brick & Glass",
+    blueprint: buildModernBuildingBlueprint(),
   },
 ];
 

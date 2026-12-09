@@ -192,8 +192,14 @@ export function exportBuildSheetPDF(
     margin + 4,
     y + 5.5
   );
+  const bulkSummary =
+    cutResult.bulkByMaterial.length > 0
+      ? `   |   Bulk: ${cutResult.bulkByMaterial
+          .map((b) => `${b.unitsRequired} ${b.billingUnit}`)
+          .join(", ")}`
+      : "";
   doc.text(
-    `Parts: ${blueprint.parts.length}   |   Sheets: ${cutResult.totalSheets}   |   Linear Bars: ${cutResult.totalLinearBars}   |   Est. Cost: $${bom.estimatedTotalCost.toFixed(0)}`,
+    `Parts: ${blueprint.parts.length}   |   Sheets: ${cutResult.totalSheets}   |   Bars/Beams: ${cutResult.totalLinearBars}${bulkSummary}   |   Est. Cost: $${bom.estimatedTotalCost.toFixed(0)}`,
     margin + 4,
     y + 10.5
   );
@@ -261,8 +267,10 @@ export function exportBuildSheetPDF(
     doc.text(item.materialName.slice(0, 36), margin + 2, y + 3.8);
     doc.text(item.stockDimensions.slice(0, 26), margin + 72, y + 3.8);
     const unitText =
-      item.unitsRequired === 1
-        ? item.unitLabel.replace(/s$/, "")
+      item.unitLabel === "sheets" || item.unitLabel === "lengths"
+        ? item.unitsRequired === 1
+          ? item.unitLabel.replace(/s$/, "")
+          : item.unitLabel
         : item.unitLabel;
     doc.text(`${item.unitsRequired} ${unitText}`, margin + 124, y + 3.8);
     doc.text(`${item.utilizationPct.toFixed(0)}%`, margin + 142, y + 3.8);
@@ -288,7 +296,7 @@ export function exportBuildSheetPDF(
   ensureSpace(22);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(11);
-  doc.text("2. Cut Parts Schedule", margin, y);
+  doc.text("2. Cut & Component Parts Schedule", margin, y);
   y += 5;
 
   doc.setFontSize(7.8);
@@ -324,7 +332,7 @@ export function exportBuildSheetPDF(
     y = 16;
     doc.setFont("helvetica", "bold");
     doc.setFontSize(12);
-    doc.text("3. Optimized 2D Sheet Cut Diagrams", margin, y);
+    doc.text("3. Optimized 2D Sheet & Pattern Cut Diagrams", margin, y);
     y += 7;
 
     for (const matOpt of cutResult.sheetsByMaterial) {
@@ -358,9 +366,25 @@ export function exportBuildSheetPDF(
           const pw = p.placedLengthMm * scaleX;
           const ph = p.placedWidthMm * scaleY;
 
-          doc.setFillColor(229, 207, 174);
-          doc.setDrawColor(140, 92, 42);
-          doc.rect(px, py, pw, ph, "FD");
+          if (p.shape === "gable") {
+            doc.setFillColor(246, 238, 224);
+            doc.setDrawColor(180, 150, 110);
+            doc.rect(px, py, pw, ph, "FD");
+            doc.setFillColor(229, 207, 174);
+            doc.setDrawColor(140, 92, 42);
+            doc.triangle(px, py + ph, px + pw, py + ph, px + pw / 2, py, "FD");
+          } else if (p.shape === "wedge") {
+            doc.setFillColor(246, 238, 224);
+            doc.setDrawColor(180, 150, 110);
+            doc.rect(px, py, pw, ph, "FD");
+            doc.setFillColor(229, 207, 174);
+            doc.setDrawColor(140, 92, 42);
+            doc.triangle(px, py + ph, px + pw, py + ph, px, py, "FD");
+          } else {
+            doc.setFillColor(229, 207, 174);
+            doc.setDrawColor(140, 92, 42);
+            doc.rect(px, py, pw, ph, "FD");
+          }
 
           if (pw > 14 && ph > 6) {
             doc.setFont("helvetica", "bold");
@@ -386,7 +410,7 @@ export function exportBuildSheetPDF(
   doc.setFont("helvetica", "bold");
   doc.setFontSize(11);
   doc.setTextColor(28, 25, 23);
-  doc.text("4. Hardware & Assembly Sequence", margin, y);
+  doc.text("4. Hardware, Fasteners & Assembly Sequence", margin, y);
   y += 6;
 
   doc.setFont("helvetica", "normal");
@@ -394,7 +418,7 @@ export function exportBuildSheetPDF(
   for (const hw of bom.hardware) {
     ensureSpace(6);
     doc.text(
-      `• ${hw.totalQuantity}× ${hw.fastenerSpec} (${hw.jointType.replace("_", " ")})`,
+      `• ${hw.totalQuantity}× ${hw.fastenerSpec} (${hw.jointType.replace(/_/g, " ")})`,
       margin + 2,
       y
     );

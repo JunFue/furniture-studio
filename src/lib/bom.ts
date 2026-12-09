@@ -1,4 +1,5 @@
 import type {
+  FastenerDetail,
   FurnitureBlueprint,
   GrainDirection,
   JointType,
@@ -13,7 +14,7 @@ export interface StockLineItem {
   stockDimensions: string;
   thicknessMm: number;
   unitsRequired: number;
-  unitLabel: "sheets" | "lengths";
+  unitLabel: "sheets" | "lengths" | "m³" | "m²";
   utilizationPct: number;
   unitPrice: number;
   subtotalCost: number;
@@ -36,6 +37,17 @@ export interface HardwareLineItem {
   totalQuantity: number;
   connectionCount: number;
   notes: string[];
+  fastenerDetail?: FastenerDetail;
+  kitBreakdown?: string;
+}
+
+export interface FastenerBreakdown {
+  bolts: number;
+  nuts: number;
+  washers: number;
+  rivets: number;
+  screws: number;
+  other: number;
 }
 
 export interface PartScheduleRow {
@@ -59,6 +71,7 @@ export interface BillOfMaterials {
   totalEdgeBandingMeters: number;
   hardware: HardwareLineItem[];
   totalFasteners: number;
+  fastenerBreakdown: FastenerBreakdown;
   partsSchedule: PartScheduleRow[];
   estimatedMaterialCost: number;
   estimatedHardwareCost: number;
@@ -69,6 +82,11 @@ const DEFAULT_UNIT_PRICES: Record<Material["type"], number> = {
   sheet: 85,
   lumber: 32,
   metal_tube: 34,
+  paper_sheet: 1.8,
+  steel_section: 240,
+  concrete: 155,
+  glass: 145,
+  masonry: 95,
 };
 
 const FASTENER_UNIT_COST: Record<JointType, number> = {
@@ -78,7 +96,59 @@ const FASTENER_UNIT_COST: Record<JointType, number> = {
   l_bracket: 1.65,
   dado: 0.0,
   cam_lock: 0.55,
+  glue_tab: 0.04,
+  fold_crease: 0.0,
+  slot_tab: 0.0,
+  bolted_gusset: 6.5,
+  weld: 3.5,
+  base_plate: 28.0,
+  framing_nail: 0.06,
+  joist_hanger: 4.2,
+  anchor_bolt: 3.25,
+  mortar: 0.45,
+  glazing_seal: 1.25,
+  hex_bolt: 2.4,
+  rivet: 1.35,
+  self_drilling_screw: 0.28,
+  splice_plate: 18.0,
 };
+
+function formatKitBreakdown(qty: number, jointType: JointType, detail?: FastenerDetail): string | undefined {
+  if (!detail) {
+    if (jointType === "hex_bolt" || jointType === "bolted_gusset" || jointType === "splice_plate") {
+      return `${qty} bolts · ${qty} hex nuts · ${qty * 2} washers`;
+    }
+    if (jointType === "base_plate" || jointType === "anchor_bolt") {
+      return `${qty} anchor bolts · ${qty} hex nuts · ${qty} washers`;
+    }
+    if (jointType === "rivet") {
+      return `${qty} structural rivets`;
+    }
+    if (jointType === "self_drilling_screw") {
+      return `${qty} hex-washer screws`;
+    }
+    return undefined;
+  }
+
+  if (detail.kind === "hex_bolt_nut" || detail.kind === "anchor_bolt_nut") {
+    const parts = [`${qty} ${detail.kind === "anchor_bolt_nut" ? "anchor bolts" : "bolts"}`];
+    if (detail.includeNut !== false) parts.push(`${qty} hex nuts`);
+    if (detail.includeWasher !== false) {
+      const wCount = detail.kind === "anchor_bolt_nut" ? qty : qty * 2;
+      parts.push(`${wCount} washers`);
+    }
+    return parts.join(" · ");
+  }
+  if (detail.kind === "rivet") {
+    return `${qty} structural rivets`;
+  }
+  if (detail.kind === "hex_screw") {
+    return detail.includeWasher !== false
+      ? `${qty} hex screws · ${qty} washers`
+      : `${qty} hex screws`;
+  }
+  return undefined;
+}
 
 export function computeBOM(
   blueprint: FurnitureBlueprint,
@@ -122,6 +192,29 @@ export function computeBOM(
       unitsRequired,
       unitLabel: "lengths",
       utilizationPct: linOpt.utilizationPct,
+      unitPrice,
+      subtotalCost: unitsRequired * unitPrice,
+      colorHex: m.colorHex,
+    });
+  }
+
+  for (const bulkOpt of cutResult.bulkByMaterial) {
+    const m = bulkOpt.material;
+    const unitPrice =
+      priceOverrides[m.id] ?? m.pricePerStockUnit ?? DEFAULT_UNIT_PRICES[m.type];
+    const unitsRequired = bulkOpt.unitsRequired;
+    stockItems.push({
+      materialId: m.id,
+      materialName: m.name,
+      type: m.type,
+      stockDimensions:
+        m.type === "concrete"
+          ? `Cast ${m.thicknessMm}mm thick (Ready-Mix)`
+          : `${m.thicknessMm}mm Wall Masonry`,
+      thicknessMm: m.thicknessMm,
+      unitsRequired,
+      unitLabel: bulkOpt.billingUnit,
+      utilizationPct: 95,
       unitPrice,
       subtotalCost: unitsRequired * unitPrice,
       colorHex: m.colorHex,
@@ -200,14 +293,70 @@ export function computeBOM(
     0
   );
 
-  // Hardware & Fasteners aggregation
+  // Hardware & Fasteners aggregation + Steel Fastener Kit Breakdown
   const hwMap = new Map<string, HardwareLineItem>();
+  const fastenerBreakdown: FastenerBreakdown = {
+    bolts: 0,
+    nuts: 0,
+    washers: 0,
+    rivets: 0,
+    screws: 0,
+    other: 0,
+  };
+
   for (const conn of blueprint.connections) {
+    const qty = conn.quantity;
+    const d = conn.fastenerDetail;
+    const kind = d?.kind;
+
+    if (kind === "hex_bolt_nut" || kind === "anchor_bolt_nut") {
+      fastenerBreakdown.bolts += qty;
+      if (d?.includeNut !== false) fastenerBreakdown.nuts += qty;
+      if (d?.includeWasher !== false) {
+        fastenerBreakdown.washers += kind === "anchor_bolt_nut" ? qty : qty * 2;
+      }
+    } else if (kind === "rivet") {
+      fastenerBreakdown.rivets += qty;
+    } else if (kind === "hex_screw" || kind === "wood_screw") {
+      fastenerBreakdown.screws += qty;
+      if (kind === "hex_screw" && d?.includeWasher !== false) {
+        fastenerBreakdown.washers += qty;
+      }
+    } else if (
+      conn.jointType === "hex_bolt" ||
+      conn.jointType === "bolted_gusset" ||
+      conn.jointType === "splice_plate"
+    ) {
+      fastenerBreakdown.bolts += qty;
+      fastenerBreakdown.nuts += qty;
+      fastenerBreakdown.washers += qty * 2;
+    } else if (conn.jointType === "base_plate" || conn.jointType === "anchor_bolt") {
+      fastenerBreakdown.bolts += qty;
+      fastenerBreakdown.nuts += qty;
+      fastenerBreakdown.washers += qty;
+    } else if (conn.jointType === "rivet") {
+      fastenerBreakdown.rivets += qty;
+    } else if (
+      conn.jointType === "self_drilling_screw" ||
+      conn.jointType === "pocket_screw" ||
+      conn.jointType === "butt_screw"
+    ) {
+      fastenerBreakdown.screws += qty;
+    } else {
+      fastenerBreakdown.other += qty;
+    }
+
     const key = `${conn.jointType}::${conn.fastenerSpec.trim().toLowerCase()}`;
     const existing = hwMap.get(key);
     if (existing) {
-      existing.totalQuantity += conn.quantity;
+      existing.totalQuantity += qty;
       existing.connectionCount += 1;
+      if (!existing.fastenerDetail && d) existing.fastenerDetail = d;
+      existing.kitBreakdown = formatKitBreakdown(
+        existing.totalQuantity,
+        existing.jointType,
+        existing.fastenerDetail
+      );
       if (conn.notes && !existing.notes.includes(conn.notes)) {
         existing.notes.push(conn.notes);
       }
@@ -216,9 +365,11 @@ export function computeBOM(
         key,
         jointType: conn.jointType,
         fastenerSpec: conn.fastenerSpec,
-        totalQuantity: conn.quantity,
+        totalQuantity: qty,
         connectionCount: 1,
         notes: conn.notes ? [conn.notes] : [],
+        ...(d ? { fastenerDetail: d } : {}),
+        kitBreakdown: formatKitBreakdown(qty, conn.jointType, d),
       });
     }
   }
@@ -245,6 +396,7 @@ export function computeBOM(
     totalEdgeBandingMeters,
     hardware,
     totalFasteners,
+    fastenerBreakdown,
     partsSchedule,
     estimatedMaterialCost,
     estimatedHardwareCost,

@@ -713,7 +713,215 @@ async function verifyApiRoute() {
   console.log("[PASS] ThinkingLevel (MEDIUM/LOW), end-to-end 503 failover, and friendly 503 exhaustion verified.");
 }
 
+async function verifyUniversalAndSteelTests() {
+  // 1. All 10 presets covering every domain
+  assert.equal(PRESET_LIST.length, 10, "PRESET_LIST must expose 10 verified builds");
+  const categories = new Set(PRESET_LIST.map((p) => p.category));
+  for (const requiredCat of [
+    "furniture",
+    "paper_craft",
+    "steel_structure",
+    "building",
+  ] as const) {
+    assert.ok(categories.has(requiredCat), `PRESET_LIST must cover ${requiredCat}`);
+  }
+
+  // 2. Detailed steel portal frame physical connection plates & itemized fastenerBreakdown
+  const steelEntry = PRESET_LIST.find((p) => p.key === "steel_portal_frame");
+  assert.ok(steelEntry, "steel_portal_frame preset must exist");
+  const steelBp = steelEntry.blueprint;
+  const steelCut = optimizeCutList(steelBp, { kerfMm: 3.2, trimMm: 5, respectGrain: true });
+  const steelBom = computeBOM(steelBp, steelCut);
+  assert.ok(
+    steelBp.parts.some((p) => p.role === "base_plate") &&
+      steelBp.parts.some((p) => p.role === "gusset_plate") &&
+      steelBp.parts.some((p) => p.role === "splice_plate") &&
+      steelBp.parts.some((p) => p.shape === "i_beam"),
+    "Steel portal frame must include base/gusset/splice plates and i_beam members"
+  );
+  assert.ok(
+    steelBom.fastenerBreakdown.bolts > 0 &&
+      steelBom.fastenerBreakdown.nuts > 0 &&
+      steelBom.fastenerBreakdown.washers > 0 &&
+      steelBom.fastenerBreakdown.rivets > 0 &&
+      steelBom.fastenerBreakdown.screws > 0,
+    "Steel portal frame BOM must itemize bolts, nuts, washers, rivets, and screws"
+  );
+  console.log(
+    `[PASS] Steel connection detail verified: bolts=${steelBom.fastenerBreakdown.bolts}, nuts=${steelBom.fastenerBreakdown.nuts}, washers=${steelBom.fastenerBreakdown.washers}, rivets=${steelBom.fastenerBreakdown.rivets}, screws=${steelBom.fastenerBreakdown.screws}`
+  );
+
+  // 3. 3D SAT gable triangle vs flush roof pass + penetrating rafter failure + paper 0.5mm overlap failure
+  const gableCleanBp: FurnitureBlueprint = {
+    metadata: {
+      name: "SAT Gable Flush Test",
+      description: "Flush roof slope sitting directly on gable triangle",
+      category: "building",
+      overallWidthMm: 2000,
+      overallDepthMm: 2000,
+      overallHeightMm: 1500,
+      units: "m",
+      difficulty: "beginner",
+    },
+    materials: [
+      {
+        id: "mat-wall",
+        name: "Timber Panel",
+        type: "sheet",
+        thicknessMm: 100,
+        stockWidthMm: 1220,
+        stockLengthMm: 2440,
+        colorHex: "#D4A373",
+        woodGrain: false,
+      },
+    ],
+    parts: [
+      {
+        id: "base",
+        label: "Base Slab",
+        role: "slab",
+        materialId: "mat-wall",
+        shape: "box",
+        lengthMm: 2000,
+        widthMm: 2000,
+        thicknessMm: 200,
+        position: [0, 100, 0],
+        rotation: [0, 0, 0],
+        grainDirection: "none",
+        edgeBanding: { top: false, bottom: false, left: false, right: false },
+        assemblyStep: 1,
+      },
+      {
+        id: "gable-front",
+        label: "Front Gable Wall",
+        role: "gable",
+        materialId: "mat-wall",
+        shape: "gable",
+        lengthMm: 2000,
+        widthMm: 1000,
+        thicknessMm: 100,
+        position: [0, 700, 0],
+        rotation: [Math.PI / 2, 0, 0],
+        grainDirection: "none",
+        edgeBanding: { top: false, bottom: false, left: false, right: false },
+        assemblyStep: 2,
+      },
+    ],
+    connections: [],
+    assemblySteps: [
+      { stepNumber: 1, title: "Step 1", instruction: "Build base", partIds: ["base", "gable-front"] },
+    ],
+  };
+
+  // Roof slope flush onto gable triangle: slope rises 1000mm over 1000mm half-span (45 deg)
+  const alpha45 = Math.atan2(1000, 1000);
+  const s45 = Math.sin(alpha45);
+  const c45 = Math.cos(alpha45);
+  const roofThick = 80;
+  gableCleanBp.parts.push({
+    id: "roof-flush",
+    label: "Flush Roof",
+    role: "roof",
+    materialId: "mat-wall",
+    shape: "box",
+    lengthMm: Math.hypot(1000, 1000),
+    widthMm: 1000,
+    thicknessMm: roofThick,
+    position: [-500 - (roofThick / 2) * s45, 700 + (roofThick / 2) * c45, 0],
+    rotation: [0, 0, alpha45],
+    grainDirection: "none",
+    edgeBanding: { top: false, bottom: false, left: false, right: false },
+    assemblyStep: 2,
+  });
+  const satCleanRes = validateBlueprint(gableCleanBp);
+  assert.equal(satCleanRes.summary.errors, 0, "Flush roof over gable triangle must pass 3D SAT with 0 errors");
+
+  // Push roof downward so it penetrates through the gable triangle
+  const gablePenBp = structuredClone(gableCleanBp);
+  gablePenBp.parts[2].position = [-500 + 80 * s45, 700 - 80 * c45, 0];
+  const satPenRes = validateBlueprint(gablePenBp);
+  assert.ok(
+    satPenRes.issues.some((i) => i.type === "collision"),
+    "3D SAT must flag beam penetrating through gable triangle"
+  );
+
+  // Paper craft 0.5mm overlap detection
+  const paperEntry = PRESET_LIST.find((p) => p.key === "paper_cottage");
+  assert.ok(paperEntry, "paper_cottage preset must exist");
+  const paperOverlap = structuredClone(paperEntry.blueprint);
+  const pLeft = paperOverlap.parts.find((p) => p.id === "wall-left-sill");
+  assert.ok(pLeft, "paper_cottage wall-left-sill part must exist");
+  pLeft.position[0] += 0.55;
+  const paperCollRes = validateBlueprint(paperOverlap);
+  assert.ok(
+    paperCollRes.issues.some((i) => i.type === "collision"),
+    "Validator must detect ~0.5mm cardstock collision"
+  );
+  console.log("[PASS] 3D SAT gable flush/penetration and cardstock collision checks passed.");
+
+  // 4. Local parametric generator checks across all new domains
+  const paperGen = generateOrRefineLocalParametric({
+    prompt: "A4 paper craft lantern 12cm x 12cm x 22cm",
+    mode: "generate",
+  });
+  assert.equal(paperGen.metadata.category, "paper_craft");
+  assert.equal(validateBlueprint(paperGen).summary.errors, 0);
+  assert.equal(
+    optimizeCutList(paperGen, { kerfMm: 3.2, trimMm: 5, respectGrain: true }).oversizedParts.length,
+    0
+  );
+
+  const rivetSteelGen = generateOrRefineLocalParametric({
+    prompt: "8m x 10m 3-bay riveted steel frame warehouse",
+    mode: "generate",
+  });
+  assert.equal(rivetSteelGen.metadata.category, "steel_structure");
+  const rivetBom = computeBOM(
+    rivetSteelGen,
+    optimizeCutList(rivetSteelGen, { kerfMm: 3.2, trimMm: 5, respectGrain: true })
+  );
+  assert.ok(rivetBom.fastenerBreakdown.rivets > 0, "Riveted prompt must produce rivets");
+  assert.equal(validateBlueprint(rivetSteelGen).summary.errors, 0);
+
+  const boltedSteelGen = generateOrRefineLocalParametric({
+    prompt: "all bolted steel frame workshop 6m x 9m",
+    mode: "generate",
+  });
+  assert.equal(boltedSteelGen.metadata.category, "steel_structure");
+  const boltedBom = computeBOM(
+    boltedSteelGen,
+    optimizeCutList(boltedSteelGen, { kerfMm: 3.2, trimMm: 5, respectGrain: true })
+  );
+  assert.ok(boltedBom.fastenerBreakdown.bolts > 0 && boltedBom.fastenerBreakdown.nuts > 0);
+  assert.equal(boltedBom.fastenerBreakdown.rivets, 0, "All bolted prompt must replace rivets with bolts");
+  assert.equal(validateBlueprint(boltedSteelGen).summary.errors, 0);
+
+  const brickHouseGen = generateOrRefineLocalParametric({
+    prompt: "6m x 7m brick gable house",
+    mode: "generate",
+  });
+  assert.equal(brickHouseGen.metadata.category, "building");
+  const brickCut = optimizeCutList(brickHouseGen, { kerfMm: 3.2, trimMm: 5, respectGrain: true });
+  assert.ok(brickCut.bulkByMaterial.some((b) => b.material.type === "concrete"));
+  assert.ok(brickCut.bulkByMaterial.some((b) => b.material.type === "masonry"));
+  assert.equal(validateBlueprint(brickHouseGen).summary.errors, 0);
+
+  const threeStoryGen = generateOrRefineLocalParametric({
+    prompt: "3-story modern glass building 8m x 6m",
+    mode: "generate",
+  });
+  assert.equal(threeStoryGen.metadata.category, "building");
+  assert.equal(
+    threeStoryGen.parts.filter((p) => p.id.startsWith("slab-")).length,
+    4
+  );
+  assert.equal(validateBlueprint(threeStoryGen).summary.errors, 0);
+
+  console.log("[PASS] Multi-domain local parametric generation checks passed across all domains.");
+}
+
 verifyApiRoute()
+  .then(() => verifyUniversalAndSteelTests())
   .then(() => {
     console.log("\nALL CORE VERIFICATIONS PASSED!");
   })

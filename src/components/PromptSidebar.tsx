@@ -4,6 +4,7 @@ import React, { useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Focus,
   ImagePlus,
   Info,
   Layers,
@@ -30,17 +31,21 @@ import {
 } from "@/types/buildProgress";
 import {
   formatDim,
+  type BuildCategory,
   type FurnitureBlueprint,
   type PresetKey,
   type PromptHistoryItem,
   type ReferenceImageData,
   type ScaleAnchor,
+  type Vec3,
 } from "@/types/furniture";
 
 interface PromptSidebarProps {
   blueprint: FurnitureBlueprint;
   activePresetKey: PresetKey | null;
   onSelectPreset: (key: PresetKey) => void;
+  selectedDomain: BuildCategory | "all";
+  onSelectDomain: (domain: BuildCategory | "all") => void;
   prompt: string;
   onPromptChange: (val: string) => void;
   mode: "generate" | "refine";
@@ -55,6 +60,7 @@ interface PromptSidebarProps {
   onCancelBuild: () => void;
   selectedPartId: string | null;
   onSelectPart: (id: string | null) => void;
+  onFocusPoint?: (pointMm: Vec3, viewSpanMm?: number) => void;
   history: PromptHistoryItem[];
   geminiAvailable: boolean;
   buildLogs: BuildLogEntry[];
@@ -74,22 +80,78 @@ interface PromptSidebarProps {
   onResetDailyUsage: () => void;
 }
 
-const REFINE_CHIPS = [
-  "Make it 30cm wider, add a middle divider, and switch to 12mm plywood",
-  "Switch material to 18mm walnut plywood and add an extra shelf",
-  "Make it 15cm taller with an open back",
+const DOMAIN_TABS: Array<{ key: BuildCategory | "all"; label: string }> = [
+  { key: "all", label: "All" },
+  { key: "paper_craft", label: "Paper Craft" },
+  { key: "steel_structure", label: "Steel Frame" },
+  { key: "building", label: "Buildings" },
+  { key: "furniture", label: "Furniture" },
 ];
 
-const GENERATE_CHIPS = [
-  "Minimalist 120cm wide oak record player cabinet with vinyl divider bays",
-  "160cm wide mid-century walnut TV console with 3 open media bays",
-  "Compact 110cm birch studio desk with matte black steel tube legs",
-];
+const REFINE_CHIPS_BY_DOMAIN: Record<BuildCategory, string[]> = {
+  furniture: [
+    "Make it 30cm wider, add a middle divider, and switch to 12mm plywood",
+    "Switch material to 18mm walnut plywood and add an extra shelf",
+    "Make it 15cm taller with an open back",
+  ],
+  steel_structure: [
+    "Switch knee & splice joints to riveted steel connections",
+    "All hex bolts with washers & nuts across all gusset plates",
+    "Add a bay & make it 8m wide by 12m deep",
+  ],
+  paper_craft: [
+    "Scale to 22cm x 16cm footprint",
+    "Make it 4cm taller in cardstock",
+    "Convert to origami shoji paper lantern",
+  ],
+  building: [
+    "Add a second floor to the structure",
+    "Switch exterior walls to red brick masonry",
+    "Resize footprint to 8m x 10m",
+  ],
+  general: [
+    "Add an extra bay and reinforce connections with hex bolts & rivets",
+    "Increase overall height by 20%",
+  ],
+};
+
+const GENERATE_CHIPS_BY_DOMAIN: Record<BuildCategory | "all", string[]> = {
+  all: [
+    "3-bay 8m × 12m bolted & riveted steel frame hall",
+    "A4 cardstock mini gable cottage model",
+    "3-story modern glass & steel building 8m x 6m",
+    "Minimalist 120cm wide oak record player cabinet with vinyl divider bays",
+  ],
+  paper_craft: [
+    "A4 cardstock miniature gable cottage 20cm x 16cm",
+    "Origami shoji paper desk lantern 12cm x 12cm x 22cm",
+  ],
+  steel_structure: [
+    "3-bay 8m × 12m steel portal warehouse with hex bolts & rivets",
+    "Riveted 6m × 10m structural steel truss workshop",
+    "All bolted steel portal frame hangar 10m x 14m",
+  ],
+  building: [
+    "6m × 8m red brick gable house with standing-seam roof",
+    "3-story modern glass & steel pavilion 8m x 6m",
+  ],
+  furniture: [
+    "Minimalist 120cm wide oak record player cabinet with vinyl divider bays",
+    "160cm wide mid-century walnut TV console with 3 open media bays",
+    "Compact 110cm birch studio desk with matte black steel tube legs",
+  ],
+  general: [
+    "3-bay bolted steel frame pavilion 8m x 10m",
+    "A4 cardstock miniature gable cottage",
+  ],
+};
 
 export default function PromptSidebar({
   blueprint,
   activePresetKey,
   onSelectPreset,
+  selectedDomain,
+  onSelectDomain,
   prompt,
   onPromptChange,
   mode,
@@ -104,6 +166,7 @@ export default function PromptSidebar({
   onCancelBuild,
   selectedPartId,
   onSelectPart,
+  onFocusPoint,
   history,
   geminiAvailable,
   buildLogs,
@@ -167,23 +230,58 @@ export default function PromptSidebar({
     }
   };
 
-  const chips = mode === "refine" ? REFINE_CHIPS : GENERATE_CHIPS;
+  const activeCategory: BuildCategory =
+    selectedDomain !== "all"
+      ? selectedDomain
+      : blueprint.metadata.category ?? "furniture";
+  const chips =
+    mode === "refine"
+      ? REFINE_CHIPS_BY_DOMAIN[blueprint.metadata.category ?? activeCategory] ??
+        REFINE_CHIPS_BY_DOMAIN.furniture
+      : GENERATE_CHIPS_BY_DOMAIN[selectedDomain];
+
+  const visiblePresets =
+    selectedDomain === "all"
+      ? PRESET_LIST
+      : PRESET_LIST.filter((p) => p.category === selectedDomain);
 
   return (
     <aside className="no-print flex h-full flex-col border-r border-[#E4DFD5] bg-[#FAF8F4]">
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
-        {/* Quick-Start Presets */}
+        {/* Domain Filter + Quick-Start Presets */}
         <section>
           <div className="flex items-center justify-between mb-2">
             <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
-              Quick-Start Presets
+              Build Domain &amp; Presets
             </h2>
             <span className="font-mono text-[10px] text-[#78716C]">
-              Verified Builds
+              {visiblePresets.length} Verified
             </span>
           </div>
+
+          <div className="flex flex-wrap gap-1 mb-2.5">
+            {DOMAIN_TABS.map((tab) => {
+              const isSelected = selectedDomain === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  id={`domain-filter-${tab.key}`}
+                  type="button"
+                  onClick={() => onSelectDomain(tab.key)}
+                  className={`rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+                    isSelected
+                      ? "bg-[#1C1917] text-white"
+                      : "border border-[#E4DFD5] bg-white text-[#57534E] hover:border-[#C9C1B4] hover:text-[#1C1917]"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="grid grid-cols-2 gap-1.5">
-            {PRESET_LIST.map((preset) => {
+            {visiblePresets.map((preset) => {
               const active = activePresetKey === preset.key;
               return (
                 <button
@@ -259,7 +357,7 @@ export default function PromptSidebar({
             >
               <ImagePlus className="mx-auto h-5 w-5 text-[#B45309]" />
               <p className="mt-1.5 text-xs font-medium text-[#1C1917]">
-                Drop a furniture photo or sketch
+                Drop reference photo, sketch, or plan
               </p>
               <p className="mt-0.5 text-[11px] text-[#78716C]">
                 Client-compressed before sending · Optional
@@ -336,8 +434,8 @@ export default function PromptSidebar({
                 <input
                   id="anchor-width-mm"
                   type="number"
-                  min={200}
-                  max={4000}
+                  min={30}
+                  max={50000}
                   placeholder="1400"
                   value={scaleAnchor.widthMm ?? ""}
                   onChange={(e) => handleAnchorInput("widthMm", e.target.value)}
@@ -354,8 +452,8 @@ export default function PromptSidebar({
                 <input
                   id="anchor-depth-mm"
                   type="number"
-                  min={150}
-                  max={2000}
+                  min={30}
+                  max={50000}
                   placeholder="420"
                   value={scaleAnchor.depthMm ?? ""}
                   onChange={(e) => handleAnchorInput("depthMm", e.target.value)}
@@ -372,8 +470,8 @@ export default function PromptSidebar({
                 <input
                   id="anchor-height-mm"
                   type="number"
-                  min={200}
-                  max={2600}
+                  min={30}
+                  max={50000}
                   placeholder="750"
                   value={scaleAnchor.heightMm ?? ""}
                   onChange={(e) => handleAnchorInput("heightMm", e.target.value)}
@@ -595,8 +693,15 @@ export default function PromptSidebar({
                 <h3 className="text-sm font-semibold text-[#1C1917]">
                   {selectedPart.label}
                 </h3>
-                <p className="font-mono text-[10px] text-[#78716C]">
-                  {selectedPart.id} · role: {selectedPart.role}
+                <p className="font-mono text-[10px] text-[#78716C] flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    {selectedPart.id} · role: {selectedPart.role}
+                  </span>
+                  {selectedPart.shape && selectedPart.shape !== "box" && (
+                    <span className="rounded bg-[#FAF8F4] border border-[#E4DFD5] px-1 py-0.5 text-[9px] font-semibold uppercase text-[#57534E]">
+                      {selectedPart.shape.replace("_", "-")}
+                    </span>
+                  )}
                 </p>
               </div>
               <button
@@ -624,7 +729,8 @@ export default function PromptSidebar({
                   Material &amp; Step
                 </span>
                 <span className="font-medium text-[#1C1917]">
-                  {selectedPartMat?.name ?? selectedPart.materialId} · Step{" "}
+                  {selectedPartMat?.name ?? selectedPart.materialId}
+                  {selectedPartMat ? ` (${selectedPartMat.type.replace("_", " ")})` : ""} · Step{" "}
                   {selectedPart.assemblyStep}
                 </span>
               </div>
@@ -655,21 +761,69 @@ export default function PromptSidebar({
             </div>
 
             {selectedPartConnections.length > 0 && (
-              <div className="mt-2 space-y-1">
+              <div className="mt-2 space-y-1.5">
                 <span className="text-[10px] font-semibold uppercase text-[#78716C]">
-                  Joinery Links
+                  Connection &amp; Fastener Links
                 </span>
-                {selectedPartConnections.map((c) => (
-                  <div
-                    key={c.id}
-                    className="rounded border border-[#E4DFD5] bg-[#FAF8F4] px-2 py-1 text-[11px] text-[#44403C]"
-                  >
-                    <span className="font-semibold capitalize">
-                      {c.jointType.replace("_", " ")}
-                    </span>{" "}
-                    · {c.quantity}× {c.fastenerSpec}
-                  </div>
-                ))}
+                {selectedPartConnections.map((c) => {
+                  const firstAnchor = c.anchorPoints[0];
+                  return (
+                    <div
+                      key={c.id}
+                      className="rounded border border-[#E4DFD5] bg-[#FAF8F4] px-2 py-1.5 text-[11px] text-[#44403C]"
+                    >
+                      <div className="flex items-start justify-between gap-1.5">
+                        <div className="min-w-0">
+                          <span className="font-semibold capitalize">
+                            {c.jointType.replace(/_/g, " ")}
+                          </span>{" "}
+                          · {c.quantity}× {c.fastenerSpec}
+                        </div>
+                        {firstAnchor && onFocusPoint && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onFocusPoint(
+                                firstAnchor,
+                                Math.max(
+                                  320,
+                                  (c.fastenerDetail?.diameterMm ?? 16) * 22
+                                )
+                              )
+                            }
+                            className="shrink-0 inline-flex items-center gap-0.5 rounded bg-[#1C1917] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white transition hover:bg-[#B45309]"
+                            title="Zoom 3D camera onto connection point"
+                          >
+                            <Focus className="h-2.5 w-2.5" />
+                            Zoom
+                          </button>
+                        )}
+                      </div>
+                      {c.fastenerDetail && (
+                        <div className="mt-1 flex flex-wrap gap-1 font-mono text-[9px] text-[#57534E]">
+                          <span className="rounded bg-white border border-[#E4DFD5] px-1 py-0.5">
+                            Ø{c.fastenerDetail.diameterMm}×{c.fastenerDetail.lengthMm}mm
+                          </span>
+                          {c.fastenerDetail.grade && (
+                            <span className="rounded bg-[#FEF3C7] border border-[#F59E0B]/40 px-1 py-0.5 text-[#92400E] font-semibold">
+                              {c.fastenerDetail.grade}
+                            </span>
+                          )}
+                          {c.fastenerDetail.includeNut && (
+                            <span className="rounded bg-[#ECFDF5] border border-[#A7F3D0] px-1 py-0.5 text-[#065F46]">
+                              +Nut
+                            </span>
+                          )}
+                          {c.fastenerDetail.includeWasher && (
+                            <span className="rounded bg-[#EFF6FF] border border-[#BFDBFE] px-1 py-0.5 text-[#1E40AF]">
+                              +Washer
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>

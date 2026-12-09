@@ -15,9 +15,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "JoineryLab — AI Parametric 3D Furniture Builder & Cut-List Studio",
+  title: "JoineryLab — Universal Parametric 3D Builder & Cut-List Studio",
   description:
-    "Generate buildable, structurally-verified parametric 3D furniture blueprints from text prompts or reference photos, complete with 2D guillotine sheet cut-lists, BOM, and assembly guides.",
+    "Generate buildable, structurally-verified parametric 3D blueprints for paper crafts, detailed bolted/riveted steel structures, buildings, houses, and furniture from text prompts or reference photos.",
 };
 
 export default function RootLayout({
